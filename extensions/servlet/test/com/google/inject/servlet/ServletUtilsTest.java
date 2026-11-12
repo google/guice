@@ -75,6 +75,27 @@ public class ServletUtilsTest extends TestCase {
     assertEquals("foo%25-0bar", ServletUtils.normalizePath("foo%-0bar"));
   }
 
+  public void testRemoveDotSegments() {
+    assertNull(ServletUtils.removeDotSegments(null));
+    assertEquals("", ServletUtils.removeDotSegments(""));
+    assertEquals("/", ServletUtils.removeDotSegments("/"));
+    assertEquals("/foo", ServletUtils.removeDotSegments("/foo"));
+    assertEquals("/foo/", ServletUtils.removeDotSegments("/foo/"));
+    assertEquals("/foo/bar", ServletUtils.removeDotSegments("/foo//bar"));
+    assertEquals("foo/bar", ServletUtils.removeDotSegments("foo/bar"));
+    assertEquals("/.../h.thing", ServletUtils.removeDotSegments("/.../h.thing"));
+    assertEquals("/..foo/bar..", ServletUtils.removeDotSegments("/..foo/bar.."));
+    assertEquals("/foo/bar", ServletUtils.removeDotSegments("/foo/./bar"));
+    assertEquals("/foo/", ServletUtils.removeDotSegments("/foo/."));
+    assertEquals("/bar", ServletUtils.removeDotSegments("/foo/../bar"));
+    assertEquals("/foo/", ServletUtils.removeDotSegments("/foo/bar/.."));
+    assertEquals("/", ServletUtils.removeDotSegments("/foo/.."));
+    assertEquals("/", ServletUtils.removeDotSegments("/.."));
+    assertEquals("/secret", ServletUtils.removeDotSegments("/../../secret"));
+    assertEquals("/secret", ServletUtils.removeDotSegments("/foo/../../../secret"));
+    assertEquals("secret", ServletUtils.removeDotSegments("../secret"));
+  }
+
   private String getContextRelativePath(String contextPath, String requestPath) {
     HttpServletRequest mock = mock(HttpServletRequest.class);
     when(mock.getContextPath()).thenReturn(contextPath);

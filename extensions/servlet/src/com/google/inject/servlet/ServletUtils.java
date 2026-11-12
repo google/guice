@@ -114,6 +114,52 @@ final class ServletUtils {
     return sb.toString();
   }
 
+  /**
+   * Removes {@code "."} and {@code ".."} segments from an already percent-decoded path, and
+   * collapses repeated {@code '/'} separators. {@code ".."} segments that would climb above the
+   * start of the path are dropped.
+   *
+   * <p>Percent-decoding a path can turn encoded separators into real ones (e.g. {@code "..%2F"}
+   * becomes {@code "../"}), producing traversal sequences that were not resolved when the request
+   * was routed by {@link #normalizePath}, which deliberately preserves {@code %2F}. This must be
+   * applied to any decoded path that is handed to user code.
+   */
+  static String removeDotSegments(String path) {
+    if (path == null || path.isEmpty()) {
+      return path;
+    }
+    List<String> segments = new ArrayList<>();
+    // Whether the result should end with '/', e.g. for "/foo/", "/foo/." or "/foo/bar/..". A
+    // trailing "." or ".." names a directory, so (as in RFC 3986 section 5.2.4) the result keeps a
+    // trailing '/': "/foo/." -> "/foo/" and "/foo/bar/.." -> "/foo/".
+    boolean trailingSlash = false;
+    for (String segment : SLASH_SPLITTER.split(path)) {
+      if (segment.isEmpty() || ".".equals(segment)) {
+        trailingSlash = true;
+      } else if ("..".equals(segment)) {
+        // A ".." with nothing left to remove is dropped rather than rejected, as in RFC 3986
+        // section 5.2.4 and normalizePath(). The request has already been routed at this point, and
+        // throwing from getPathInfo() would surface as an unexpected error in servlet code.
+        if (!segments.isEmpty()) {
+          segments.remove(segments.size() - 1);
+        }
+        trailingSlash = true;
+      } else {
+        segments.add(segment);
+        trailingSlash = false;
+      }
+    }
+    StringBuilder sb = new StringBuilder(path.length());
+    if (path.charAt(0) == '/') {
+      sb.append('/');
+    }
+    SLASH_JOINER.appendTo(sb, segments);
+    if (trailingSlash && !segments.isEmpty()) {
+      sb.append('/');
+    }
+    return sb.toString();
+  }
+
 
   /**
    * Percent-decodes a US-ASCII string into a Unicode string. The specified encoding is used to
