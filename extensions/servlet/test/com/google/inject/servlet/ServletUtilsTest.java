@@ -36,6 +36,11 @@ public class ServletUtilsTest extends TestCase {
     assertEquals("/admin/secret", getContextRelativePath("", "/public/..;/admin/secret"));
     assertEquals("/admin/secret", getContextRelativePath("", "/public/%2E%2E;x/admin/secret"));
     assertEquals("/foo?a=b;c", getContextRelativePath("", "/foo;p?a=b;c"));
+    assertEquals("/admin/secret", getContextRelativePath("", "/admin;x=1;y=2/secret"));
+    assertEquals("/admin/secret", getContextRelativePath("", "/admin;x/secret;y"));
+    // A segment that is nothing but a path parameter decays to an empty segment, which is
+    // preserved here exactly as "//admin/secret" already was.
+    assertEquals("//admin/secret", getContextRelativePath("", "/;jsessionid=abc/admin/secret"));
   }
 
   public void testGetContextRelativePath_preserveQuery() {
