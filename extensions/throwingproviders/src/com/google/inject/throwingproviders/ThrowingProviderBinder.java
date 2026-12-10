@@ -229,34 +229,8 @@ public class ThrowingProviderBinder {
         typeKey = null;
       }
 
-      // Create a CheckedProvider that calls our cxtor
-      CheckedProvider<T> checkedProvider =
-          new CheckedProviderWithDependencies<T>() {
-            @Override
-            public T get() throws Exception {
-              try {
-                return typeProvider.get();
-              } catch (ProvisionException pe) {
-                // Rethrow the provision cause as the actual exception
-                if (pe.getCause() instanceof Exception) {
-                  throw (Exception) pe.getCause();
-                } else if (pe.getCause() instanceof Error) {
-                  throw (Error) pe.getCause();
-                } else {
-                  // If this failed because of multiple reasons (ie, more than
-                  // one dependency failed due to scoping errors), then
-                  // the ProvisionException won't have a cause, so we need
-                  // to rethrow it as-is.
-                  throw pe;
-                }
-              }
-            }
-
-            @Override
-            public Set<Dependency<?>> getDependencies() {
-              return ImmutableSet.<Dependency<?>>of(Dependency.get(typeKey));
-            }
-          };
+      // Create a CheckedProvider that calls our cxtor without capturing SecondaryBinder/Binder.
+      CheckedProvider<T> checkedProvider = new ConstructorCheckedProvider<>(typeProvider, typeKey);
 
       Key<CheckedProvider<?>> targetKey =
           Key.get(CHECKED_PROVIDER_TYPE, UniqueAnnotations.create());
@@ -291,90 +265,16 @@ public class ThrowingProviderBinder {
         binder
             .bind(interfaceKey)
             .toProvider(
-                new ProviderWithDependencies<P>() {
-                  private final P instance =
-                      interfaceType.cast(
-                          Proxy.newProxyInstance(
-                              interfaceType.getClassLoader(),
-                              new Class<?>[] {interfaceType},
-                              new InvocationHandler() {
-                                @Override
-                                public Object invoke(Object proxy, Method method, Object[] args)
-                                    throws Throwable {
-                                  // Allow methods like .equals(..), .hashcode(..), .toString(..) to work.
-                                  if (method.getDeclaringClass() == Object.class) {
-                                    return method.invoke(this, args);
-                                  }
-
-                                  if (scopeExceptions) {
-                                    return resultProvider.get().getOrThrow();
-                                  } else {
-                                    Result result;
-                                    try {
-                                      result = resultProvider.get();
-                                    } catch (ProvisionException pe) {
-                                      Throwable cause = pe.getCause();
-                                      if (cause instanceof ResultException) {
-                                        throw ((ResultException) cause).getCause();
-                                      } else {
-                                        throw pe;
-                                      }
-                                    }
-                                    return result.getOrThrow();
-                                  }
-                                }
-                              }));
-
-                  @Override
-                  public P get() {
-                    return instance;
-                  }
-
-                  @Override
-                  public Set<Dependency<?>> getDependencies() {
-                    return ImmutableSet.<Dependency<?>>of(Dependency.get(resultKey));
-                  }
-                });
+                new CheckedProviderProxyProvider<>(
+                    interfaceType, resultKey, resultProvider, scopeExceptions));
       }
 
       // The provider is unscoped, but the user may apply a scope to it through the
       // ScopedBindingBuilder this returns.
-      return binder.bind(resultKey).toProvider(createResultProvider(targetKey, targetProvider));
-    }
-
-    private ProviderWithDependencies<Result> createResultProvider(
-        final Key<? extends CheckedProvider<?>> targetKey,
-        final Provider<? extends CheckedProvider<?>> targetProvider) {
-      return new ProviderWithDependencies<Result>() {
-        @Override
-        public Result get() {
-          try {
-            return Result.forValue(targetProvider.get().get());
-          } catch (Exception e) {
-            for (Class<? extends Throwable> exceptionType : exceptionTypes) {
-              if (exceptionType.isInstance(e)) {
-                if (scopeExceptions) {
-                  return Result.forException(e);
-                } else {
-                  throw new ResultException(e);
-                }
-              }
-            }
-
-            if (e instanceof RuntimeException) {
-              throw (RuntimeException) e;
-            } else {
-              // this should never happen
-              throw new RuntimeException(e);
-            }
-          }
-        }
-
-        @Override
-        public Set<Dependency<?>> getDependencies() {
-          return ImmutableSet.<Dependency<?>>of(Dependency.get(targetKey));
-        }
-      };
+      return binder
+          .bind(resultKey)
+          .toProvider(
+              new ResultProvider(targetKey, targetProvider, exceptionTypes, scopeExceptions));
     }
 
     /**
@@ -428,6 +328,170 @@ public class ThrowingProviderBinder {
       } else {
         return Key.get(typeLiteral);
       }
+    }
+  }
+
+  /**
+   * {@link CheckedProviderWithDependencies} backed by a {@code @ThrowingInject} constructor; static
+   * so long-lived bindings do not retain {@link SecondaryBinder} or its configuration-time {@link
+   * Binder}.
+   */
+  private static final class ConstructorCheckedProvider<T>
+      implements CheckedProviderWithDependencies<T> {
+    private final Provider<T> typeProvider;
+    private final Key<? extends T> typeKey;
+
+    ConstructorCheckedProvider(Provider<T> typeProvider, Key<? extends T> typeKey) {
+      this.typeProvider = typeProvider;
+      this.typeKey = typeKey;
+    }
+
+    @Override
+    public T get() throws Exception {
+      try {
+        return typeProvider.get();
+      } catch (ProvisionException pe) {
+        // Rethrow the provision cause as the actual exception
+        if (pe.getCause() instanceof Exception) {
+          throw (Exception) pe.getCause();
+        } else if (pe.getCause() instanceof Error) {
+          throw (Error) pe.getCause();
+        } else {
+          // If this failed because of multiple reasons (ie, more than
+          // one dependency failed due to scoping errors), then
+          // the ProvisionException won't have a cause, so we need
+          // to rethrow it as-is.
+          throw pe;
+        }
+      }
+    }
+
+    @Override
+    public Set<Dependency<?>> getDependencies() {
+      return ImmutableSet.<Dependency<?>>of(Dependency.get(typeKey));
+    }
+  }
+
+  /**
+   * {@link InvocationHandler} for a {@link CheckedProvider} proxy; static so proxies do not retain
+   * {@link SecondaryBinder} or its configuration-time {@link Binder}.
+   */
+  private static final class CheckedProviderInvocationHandler implements InvocationHandler {
+    private final Provider<Result> resultProvider;
+    private final boolean scopeExceptions;
+
+    CheckedProviderInvocationHandler(Provider<Result> resultProvider, boolean scopeExceptions) {
+      this.resultProvider = resultProvider;
+      this.scopeExceptions = scopeExceptions;
+    }
+
+    @Override
+    public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+      // Allow methods like .equals(..), .hashcode(..), .toString(..) to work.
+      if (method.getDeclaringClass() == Object.class) {
+        return method.invoke(this, args);
+      } else if (scopeExceptions) {
+        return resultProvider.get().getOrThrow();
+      } else {
+        Result result;
+        try {
+          result = resultProvider.get();
+        } catch (ProvisionException pe) {
+          Throwable cause = pe.getCause();
+          if (cause instanceof ResultException) {
+            throw ((ResultException) cause).getCause();
+          } else {
+            throw pe;
+          }
+        }
+        return result.getOrThrow();
+      }
+    }
+  }
+
+  /**
+   * Supplies the singleton dynamic proxy for a {@link CheckedProvider} interface; static so
+   * long-lived bindings do not retain {@link SecondaryBinder} or its configuration-time {@link
+   * Binder}.
+   */
+  private static final class CheckedProviderProxyProvider<P>
+      implements ProviderWithDependencies<P> {
+    private final P instance;
+    private final Key<Result> resultKey;
+
+    CheckedProviderProxyProvider(
+        Class<P> interfaceType,
+        Key<Result> resultKey,
+        Provider<Result> resultProvider,
+        boolean scopeExceptions) {
+      this.resultKey = resultKey;
+      this.instance =
+          interfaceType.cast(
+              Proxy.newProxyInstance(
+                  interfaceType.getClassLoader(),
+                  new Class<?>[] {interfaceType},
+                  new CheckedProviderInvocationHandler(resultProvider, scopeExceptions)));
+    }
+
+    @Override
+    public P get() {
+      return instance;
+    }
+
+    @Override
+    public Set<Dependency<?>> getDependencies() {
+      return ImmutableSet.<Dependency<?>>of(Dependency.get(resultKey));
+    }
+  }
+
+  /**
+   * Adapts a {@link CheckedProvider} into a Guice-scopable {@link Result}; static so long-lived
+   * bindings do not retain {@link SecondaryBinder} or its configuration-time {@link Binder}.
+   */
+  private static final class ResultProvider implements ProviderWithDependencies<Result> {
+    private final Key<? extends CheckedProvider<?>> targetKey;
+    private final Provider<? extends CheckedProvider<?>> targetProvider;
+    private final List<Class<? extends Throwable>> exceptionTypes;
+    private final boolean scopeExceptions;
+
+    ResultProvider(
+        Key<? extends CheckedProvider<?>> targetKey,
+        Provider<? extends CheckedProvider<?>> targetProvider,
+        List<Class<? extends Throwable>> exceptionTypes,
+        boolean scopeExceptions) {
+      this.targetKey = targetKey;
+      this.targetProvider = targetProvider;
+      this.exceptionTypes = exceptionTypes;
+      this.scopeExceptions = scopeExceptions;
+    }
+
+    @Override
+    public Result get() {
+      try {
+        return Result.forValue(targetProvider.get().get());
+      } catch (Exception e) {
+        for (Class<? extends Throwable> exceptionType : exceptionTypes) {
+          if (exceptionType.isInstance(e)) {
+            if (scopeExceptions) {
+              return Result.forException(e);
+            } else {
+              throw new ResultException(e);
+            }
+          }
+        }
+
+        if (e instanceof RuntimeException) {
+          throw (RuntimeException) e;
+        } else {
+          // this should never happen
+          throw new RuntimeException(e);
+        }
+      }
+    }
+
+    @Override
+    public Set<Dependency<?>> getDependencies() {
+      return ImmutableSet.<Dependency<?>>of(Dependency.get(targetKey));
     }
   }
 

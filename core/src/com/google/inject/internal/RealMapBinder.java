@@ -262,7 +262,8 @@ public final class RealMapBinder<K, V> implements Module {
       TypeLiteral<V> valueType,
       Key<Map<K, V>> mapKey,
       RealMultibinder<Map.Entry<K, Provider<V>>> entrySetBinder) {
-    this.bindingSelection = new BindingSelection<>(keyType, valueType, mapKey, entrySetBinder);
+    this.bindingSelection =
+        new BindingSelection<>(keyType, valueType, mapKey, entrySetBinder.getBindingSelection());
     this.binder = binder;
     this.entrySetBinder = entrySetBinder;
   }
@@ -277,14 +278,14 @@ public final class RealMapBinder<K, V> implements Module {
   Key<V> getKeyForNewValue(K key) {
     checkNotNull(key, "key");
     checkConfiguration(!bindingSelection.isInitialized(), "MapBinder was already initialized");
-    RealMultibinder<Map.Entry<K, Provider<V>>> entrySetBinder =
-        bindingSelection.getEntrySetBinder();
 
     Key<V> valueKey =
         Key.get(
             bindingSelection.getValueType(),
             new RealElement(
-                entrySetBinder.getSetName(), MAPBINDER, bindingSelection.getKeyType().toString()));
+                bindingSelection.getEntrySetSelection().getSetName(),
+                MAPBINDER,
+                bindingSelection.getKeyType().toString()));
     entrySetBinder.addBinding().toProvider(new ProviderMapEntry<K, V>(key, valueKey));
     return valueKey;
   }
@@ -327,7 +328,7 @@ public final class RealMapBinder<K, V> implements Module {
     // safe to massage the return type like this
     binder
         .bind(bindingSelection.getEntrySetJakartaProviderKey())
-        .to((Key) bindingSelection.getEntrySetBinder().getSetKey());
+        .to((Key) bindingSelection.getEntrySetSelection().getSetKey());
   }
 
   @Override
@@ -378,7 +379,9 @@ public final class RealMapBinder<K, V> implements Module {
         jakartaProviderCollectionMultimapKey;
     private Key<Set<Map.Entry<K, jakarta.inject.Provider<V>>>> entrySetJakartaProviderKey;
 
-    private final RealMultibinder<Map.Entry<K, Provider<V>>> entrySetBinder;
+    // Hold only the entry-set BindingSelection (not RealMultibinder) so long-lived injector
+    // providers cannot retain the configuration-time Binder.
+    private final RealMultibinder.BindingSelection<Map.Entry<K, Provider<V>>> entrySetSelection;
 
     private InitializationState initializationState;
 
@@ -402,11 +405,11 @@ public final class RealMapBinder<K, V> implements Module {
         TypeLiteral<K> keyType,
         TypeLiteral<V> valueType,
         Key<Map<K, V>> mapKey,
-        RealMultibinder<Map.Entry<K, Provider<V>>> entrySetBinder) {
+        RealMultibinder.BindingSelection<Map.Entry<K, Provider<V>>> entrySetSelection) {
       this.keyType = keyType;
       this.valueType = valueType;
       this.mapKey = mapKey;
-      this.entrySetBinder = entrySetBinder;
+      this.entrySetSelection = entrySetSelection;
       this.initializationState = InitializationState.UNINITIALIZED;
     }
 
@@ -425,10 +428,10 @@ public final class RealMapBinder<K, V> implements Module {
       // one of them permits duplicates, then the map binder as a whole will permit duplicates.
       // Since permitDuplicates() may not have been called on this instance, we need to go
       // to the injector to see if permitDuplicates was set.
-      permitsDuplicates = entrySetBinder.permitsDuplicates(injector);
+      permitsDuplicates = entrySetSelection.permitsDuplicates(injector);
 
-      // We now build the Map<K, Set<Binding<V>>> from the entrySetBinder.
-      // The entrySetBinder contains all of the ProviderMapEntrys, and once
+      // We now build the Map<K, Set<Binding<V>>> from the entrySetSelection.
+      // The entrySetSelection contains all of the ProviderMapEntrys, and once
       // we have those, it's easy to iterate through them to organize them by K.
       Map<K, ImmutableSet.Builder<Binding<V>>> bindingMultimapMutable = new LinkedHashMap<>();
       Map<K, Binding<V>> bindingMapMutable = new LinkedHashMap<>();
@@ -438,10 +441,10 @@ public final class RealMapBinder<K, V> implements Module {
 
       ImmutableList.Builder<Map.Entry<K, Binding<V>>> entriesBuilder = ImmutableList.builder();
 
-      // We get all of the Bindings that were put into the entrySetBinder
+      // We get all of the Bindings that were put into the entrySetSelection
       for (Binding<Map.Entry<K, Provider<V>>> binding :
-          injector.findBindingsByType(entrySetBinder.getElementTypeLiteral())) {
-        if (entrySetBinder.containsElement(binding)) {
+          injector.findBindingsByType(entrySetSelection.getElementTypeLiteral())) {
+        if (entrySetSelection.containsElement(binding)) {
 
           // Protected by findBindingByType() and the fact that all providers are added by us
           // in addBinding(). It would theoretically be possible for someone to directly
@@ -527,7 +530,7 @@ public final class RealMapBinder<K, V> implements Module {
     }
 
     private boolean containsElement(Element element) {
-      if (entrySetBinder.containsElement(element)) {
+      if (entrySetSelection.containsElement(element)) {
         return true;
       }
 
@@ -546,7 +549,7 @@ public final class RealMapBinder<K, V> implements Module {
           || key.equals(getJakartaProviderSetMultimapKey())
           || key.equals(getProviderCollectionMultimapKey())
           || key.equals(getJakartaProviderCollectionMultimapKey())
-          || key.equals(entrySetBinder.getSetKey())
+          || key.equals(entrySetSelection.getSetKey())
           || key.equals(getEntrySetJakartaProviderKey())
           || key.equals(getMapOfKeyExtendsValueKey())
           || matchesValueKey(key);
@@ -555,7 +558,7 @@ public final class RealMapBinder<K, V> implements Module {
     /** Returns true if the key indicates this is a value in the map. */
     private boolean matchesValueKey(Key<?> key) {
       return key.getAnnotation() instanceof RealElement
-          && ((RealElement) key.getAnnotation()).setName().equals(entrySetBinder.getSetName())
+          && ((RealElement) key.getAnnotation()).setName().equals(entrySetSelection.getSetName())
           && ((RealElement) key.getAnnotation()).type() == MAPBINDER
           && ((RealElement) key.getAnnotation()).keyType().equals(keyType.toString())
           && key.getTypeLiteral().equals(valueType);
@@ -679,8 +682,8 @@ public final class RealMapBinder<K, V> implements Module {
       return mapKey;
     }
 
-    private RealMultibinder<Map.Entry<K, Provider<V>>> getEntrySetBinder() {
-      return entrySetBinder;
+    private RealMultibinder.BindingSelection<Map.Entry<K, Provider<V>>> getEntrySetSelection() {
+      return entrySetSelection;
     }
 
     private boolean permitsDuplicates() {
@@ -719,9 +722,12 @@ public final class RealMapBinder<K, V> implements Module {
 
     @Override
     protected void doInitialize(InjectorImpl injector, Errors errors) {
-      ImmutableMap.Builder<K, Provider<V>> mapOfProvidersBuilder = ImmutableMap.builder();
-      ImmutableSet.Builder<Dependency<?>> dependenciesBuilder = ImmutableSet.builder();
-      for (Map.Entry<K, Binding<V>> entry : bindingSelection.getMapBindings().entrySet()) {
+      ImmutableMap<K, Binding<V>> mapBindings = bindingSelection.getMapBindings();
+      ImmutableMap.Builder<K, Provider<V>> mapOfProvidersBuilder =
+          ImmutableMap.builderWithExpectedSize(mapBindings.size());
+      ImmutableSet.Builder<Dependency<?>> dependenciesBuilder =
+          ImmutableSet.builderWithExpectedSize(mapBindings.size());
+      for (Map.Entry<K, Binding<V>> entry : mapBindings.entrySet()) {
         mapOfProvidersBuilder.put(entry.getKey(), entry.getValue().getProvider());
         dependenciesBuilder.add(Dependency.get(getKeyOfProvider(entry.getValue().getKey())));
       }
@@ -775,7 +781,8 @@ public final class RealMapBinder<K, V> implements Module {
       @SuppressWarnings("unchecked")
       K[] keysArray = (K[]) new Object[bindingSelection.getMapBindings().size()];
       keys = keysArray;
-      ImmutableSet.Builder<Dependency<?>> dependenciesBuilder = ImmutableSet.builder();
+      ImmutableSet.Builder<Dependency<?>> dependenciesBuilder =
+          ImmutableSet.builderWithExpectedSize(bindingSelection.getMapBindings().size());
       int i = 0;
       for (Map.Entry<K, Binding<V>> entry : bindingSelection.getMapBindings().entrySet()) {
         dependenciesBuilder.add(Dependency.get(entry.getValue().getKey()));
@@ -805,7 +812,8 @@ public final class RealMapBinder<K, V> implements Module {
         return ImmutableMap.of();
       }
 
-      ImmutableMap.Builder<K, V> resultBuilder = ImmutableMap.builder();
+      ImmutableMap.Builder<K, V> resultBuilder =
+          ImmutableMap.builderWithExpectedSize(localInjectors.length);
       K[] localKeys = keys;
       for (int i = 0; i < localInjectors.length; i++) {
         SingleParameterInjector<V> injector = localInjectors[i];
@@ -938,7 +946,7 @@ public final class RealMapBinder<K, V> implements Module {
         }
 
         if (element instanceof ProviderInstanceBinding
-            && bindingSelection.getEntrySetBinder().containsElement(element)) {
+            && bindingSelection.getEntrySetSelection().containsElement(element)) {
           // Safe because of the instanceof check, and containsElement() check
           @SuppressWarnings({"unchecked", "rawtypes"})
           ProviderInstanceBinding<Map.Entry<K, Provider<V>>> entryBinding =
@@ -1105,11 +1113,12 @@ public final class RealMapBinder<K, V> implements Module {
       @Override
       protected void doInitialize(InjectorImpl injector, Errors errors) {
         ImmutableMap.Builder<K, Set<Provider<V>>> multimapOfProvidersBuilder =
-            ImmutableMap.builder();
+            ImmutableMap.builderWithExpectedSize(bindingSelection.getMultimapBindings().size());
         ImmutableSet.Builder<Dependency<?>> dependenciesBuilder = ImmutableSet.builder();
         for (Map.Entry<K, Set<Binding<V>>> entry :
             bindingSelection.getMultimapBindings().entrySet()) {
-          ImmutableSet.Builder<Provider<V>> providersBuilder = ImmutableSet.builder();
+          ImmutableSet.Builder<Provider<V>> providersBuilder =
+              ImmutableSet.builderWithExpectedSize(entry.getValue().size());
           for (Binding<V> binding : entry.getValue()) {
             providersBuilder.add(binding.getProvider());
             dependenciesBuilder.add(Dependency.get(getKeyOfProvider(binding.getKey())));
@@ -1220,7 +1229,8 @@ public final class RealMapBinder<K, V> implements Module {
             ImmutableMap.builderWithExpectedSize(perKeyDatas.length);
 
         for (PerKeyData<K, V> perKeyData : perKeyDatas) {
-          ImmutableSet.Builder<V> bindingsBuilder = ImmutableSet.builder();
+          ImmutableSet.Builder<V> bindingsBuilder =
+              ImmutableSet.builderWithExpectedSize(perKeyData.injectors.length);
           SingleParameterInjector<V>[] injectors = perKeyData.injectors;
           for (int i = 0; i < injectors.length; i++) {
             SingleParameterInjector<V> injector = injectors[i];
