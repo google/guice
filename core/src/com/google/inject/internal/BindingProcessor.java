@@ -19,6 +19,7 @@ package com.google.inject.internal;
 import com.google.inject.Binding;
 import com.google.inject.Key;
 import com.google.inject.Provider;
+import com.google.inject.Scopes;
 import com.google.inject.spi.ConstructorBinding;
 import com.google.inject.spi.ConvertedConstantBinding;
 import com.google.inject.spi.ExposedBinding;
@@ -30,6 +31,7 @@ import com.google.inject.spi.ProviderBinding;
 import com.google.inject.spi.ProviderInstanceBinding;
 import com.google.inject.spi.ProviderKeyBinding;
 import com.google.inject.spi.UntargettedBinding;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 
@@ -116,12 +118,22 @@ final class BindingProcessor extends AbstractBindingProcessor {
                     source,
                     injectionPoints,
                     errors);
-            InternalFactory<? extends T> factory =
-                ref.isPresent()
-                    ? new InitializableFactory<>(ref.get())
-                    : ConstantFactory.create(instance, source);
-            InternalFactory<? extends T> scopedFactory =
-                Scoping.scope(key, injector, factory, source, scoping);
+            InternalFactory<? extends T> scopedFactory;
+            if (ref.isPresent()) {
+              scopedFactory =
+                  Scoping.scope(
+                      key, injector, new InitializableFactory<>(ref.get()), source, scoping);
+            } else {
+              InternalFactory<? extends T> constantFactory =
+                  ConstantFactory.create(instance, source);
+              // Plain toInstance() bindings without member injection or listeners are already
+              // immutable constants; skip SingletonScope wrappers while preserving
+              // Scoping.EAGER_SINGLETON on InstanceBindingImpl for SPI parity.
+              scopedFactory =
+                  Objects.equals(scoping.getScopeInstance(), Scopes.SINGLETON)
+                      ? constantFactory
+                      : Scoping.scope(key, injector, constantFactory, source, scoping);
+            }
             putBinding(
                 new InstanceBindingImpl<T>(
                     injector, key, source, scopedFactory, injectionPoints, instance));

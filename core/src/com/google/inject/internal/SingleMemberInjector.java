@@ -24,6 +24,15 @@ interface SingleMemberInjector {
   void inject(InternalContext context, Object o) throws InternalProvisionException;
 
   /**
+   * Injects a one-shot instance (e.g. a {@code @Singleton} or {@code toInstance} binding), avoiding
+   * lazy FastClass bytecode generation and warmup state initialization when not already generated.
+   */
+  default void injectSingleUse(InternalContext context, Object o)
+      throws InternalProvisionException {
+    inject(context, o);
+  }
+
+  /**
    * Returns a method handle for injecting the member.
    *
    * <p>The signature is {@code (Object, InternalContext) -> void} where the first parameter is the

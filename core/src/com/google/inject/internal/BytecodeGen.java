@@ -20,6 +20,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.inject.internal.aop.ClassBuilding.buildFastClass;
 import static com.google.inject.internal.aop.ClassBuilding.canEnhance;
 import static com.google.inject.internal.aop.ClassBuilding.canFastInvoke;
+import static com.google.inject.internal.aop.ClassBuilding.canFastInvokeMethod;
 import static com.google.inject.internal.aop.ClassBuilding.signature;
 
 import com.google.common.cache.CacheBuilder;
@@ -30,6 +31,7 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Executable;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
 import java.util.BitSet;
 import java.util.function.BiFunction;
@@ -126,6 +128,51 @@ public final class BytecodeGen {
     return enhancer.apply(signature(method));
   }
 
+  /** Sentinel invoker indicating callers must use reflection instead of a generated FastClass. */
+  private static final class ReflectionFallback implements BiFunction<Object, Object[], Object> {
+    @Override
+    public Object apply(Object target, Object[] args) {
+      throw new AssertionError("unreachable");
+    }
+  }
+
+  private static final BiFunction<Object, Object[], Object> REFLECTION_FALLBACK =
+      new ReflectionFallback();
+
+  /** Returns {@code true} if {@code fn} is the {@link BytecodeGen} reflection-fallback sentinel. */
+  static boolean isReflectionFallback(BiFunction<Object, Object[], Object> fn) {
+    return fn == REFLECTION_FALLBACK;
+  }
+
+  /** Marks {@code member} accessible when the member or its declaring class is non-public. */
+  static void setAccessibleIfNonPublic(Executable member) {
+    if (!Modifier.isPublic(member.getModifiers())
+        || !Modifier.isPublic(member.getDeclaringClass().getModifiers())) {
+      member.setAccessible(true);
+    }
+  }
+
+  /**
+   * Resolves the lazy FastClass invoker for {@code member}, or marks {@code member} accessible and
+   * returns the reflection-fallback sentinel if FastClass generation is unavailable.
+   */
+  static BiFunction<Object, Object[], Object> resolveFastMemberOrFallback(Executable member) {
+    BiFunction<Object, Object[], Object> fn;
+    try {
+      fn =
+          member instanceof Constructor<?>
+              ? fastConstructor((Constructor<?>) member)
+              : fastMethod((Method) member);
+    } catch (Exception | LinkageError e) {
+      fn = null;
+    }
+    if (fn == null) {
+      setAccessibleIfNonPublic(member);
+      return REFLECTION_FALLBACK;
+    }
+    return fn;
+  }
+
   /**
    * Returns a fast invoker for the given constructor. The invoker function ignores the first
    * parameter and accepts an array of arguments for the constructor in the second parameter.
@@ -143,10 +190,11 @@ public final class BytecodeGen {
    * Returns a fast invoker for the given method. The invoker function accepts an instance, which
    * will be {@code null} for static methods, and an array of arguments for the method.
    *
-   * <p>Returns {@code null} if the method cannot be "fast-invoked" due to visibility issues.
+   * <p>Returns {@code null} if the method cannot be "fast-invoked" due to visibility issues or
+   * because it is unannotated, synthetic, or a bridge method.
    */
   static BiFunction<Object, Object[], Object> fastMethod(Method method) {
-    if (canFastInvoke(method)) {
+    if (canFastInvokeMethod(method)) {
       return fastClass(method).apply(signature(method));
     }
     return null;

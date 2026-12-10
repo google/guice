@@ -20,14 +20,16 @@ import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Preconditions.checkState;
 
 import com.google.common.base.MoreObjects;
-import com.google.common.base.Objects;
 import com.google.common.collect.ImmutableSet;
 import com.google.inject.Binder;
 import com.google.inject.Key;
 import com.google.inject.Provider;
 import com.google.inject.internal.Errors;
+import com.google.inject.internal.GuiceInternal;
+import com.google.inject.internal.MoreTypes;
 import com.google.inject.util.Types;
-import java.util.Set;
+import java.util.Objects;
+import javax.annotation.Nullable;
 
 /**
  * A lookup of the provider for a type. Lookups are created explicitly in a module using {@link
@@ -41,18 +43,32 @@ import java.util.Set;
  * @since 2.0
  */
 public final class ProviderLookup<T> implements Element {
+  /** Precomputed {@code Objects.hash(null, -1, 0)} matching {@link Dependency#hashCode()}. */
+  private static final int FREESTANDING_DEPENDENCY_HASH_PREFIX = Objects.hash(null, -1, 0);
+
   private final Object source;
-  private final Dependency<T> dependency;
+
+  /**
+   * Stores either a canonicalized {@link Key} (for freestanding {@link #ProviderLookup(Object,
+   * Key)} lookups, avoiding permanent {@link Dependency} allocation) or an explicit {@link
+   * Dependency}.
+   */
+  private final Object keyOrDependency;
+
   private Provider<T> delegate;
+  @Nullable private LookupProvider<T> primaryProvider;
 
   public ProviderLookup(Object source, Key<T> key) {
-    this(source, Dependency.get(checkNotNull(key, "key")));
+    this.source = checkNotNull(source, "source");
+    this.keyOrDependency = MoreTypes.canonicalizeKey(checkNotNull(key, "key"));
   }
 
-  /** @since 4.0 */
+  /**
+   * @since 4.0
+   */
   public ProviderLookup(Object source, Dependency<T> dependency) {
     this.source = checkNotNull(source, "source");
-    this.dependency = checkNotNull(dependency, "dependency");
+    this.keyOrDependency = checkNotNull(dependency, "dependency");
   }
 
   @Override
@@ -60,13 +76,49 @@ public final class ProviderLookup<T> implements Element {
     return source;
   }
 
+  @SuppressWarnings("unchecked") // keyOrDependency is either Key<T> or Dependency<T>
   public Key<T> getKey() {
-    return dependency.getKey();
+    return (keyOrDependency instanceof Key)
+        ? (Key<T>) keyOrDependency
+        : ((Dependency<T>) keyOrDependency).getKey();
   }
 
-  /** @since 4.0 */
+  /**
+   * Returns the dependency for this lookup.
+   *
+   * @since 4.0
+   */
+  @SuppressWarnings("unchecked") // keyOrDependency is either Key<T> or Dependency<T>
   public Dependency<T> getDependency() {
-    return dependency;
+    return (keyOrDependency instanceof Dependency)
+        ? (Dependency<T>) keyOrDependency
+        : Dependency.get((Key<T>) keyOrDependency);
+  }
+
+  /**
+   * Internal helper returning the stored {@link Key} or {@link Dependency} without forcing eager
+   * {@link Dependency} allocation during lookup processing.
+   */
+  public Object getKeyOrDependency(GuiceInternal guiceInternal) {
+    checkNotNull(guiceInternal);
+    return keyOrDependency;
+  }
+
+  /**
+   * Internal helper returning the initialized non-lookup delegate of a {@link #getProvider()}
+   * instance, or {@code null} if {@code provider} is not a lookup provider or has not yet been
+   * initialized.
+   */
+  @Nullable
+  public static Provider<?> getInitializedLookupDelegate(
+      GuiceInternal guiceInternal, jakarta.inject.Provider<?> provider) {
+    checkNotNull(guiceInternal);
+    if (provider instanceof LookupProvider) {
+      Provider<?> unwrapped = unwrapDelegate(((LookupProvider<?>) provider).delegate);
+      return (unwrapped instanceof LookupProvider) ? null : unwrapped;
+    } else {
+      return null;
+    }
   }
 
   @Override
@@ -82,11 +134,21 @@ public final class ProviderLookup<T> implements Element {
   public void initializeDelegate(Provider<T> delegate) {
     checkState(this.delegate == null, "delegate already initialized");
     this.delegate = checkNotNull(delegate, "delegate");
+    LookupProvider<T> primary = this.primaryProvider;
+    if (primary != null) {
+      primary.delegate = unwrapDelegate(delegate);
+    }
   }
 
   @Override
+  @SuppressWarnings("unchecked") // keyOrDependency is either Key<T> or Dependency<T>
   public void applyTo(Binder binder) {
-    initializeDelegate(binder.withSource(getSource()).getProvider(dependency));
+    if (keyOrDependency instanceof Key) {
+      initializeDelegate(binder.withSource(getSource()).getProvider((Key<T>) keyOrDependency));
+    } else {
+      initializeDelegate(
+          binder.withSource(getSource()).getProvider((Dependency<T>) keyOrDependency));
+    }
   }
 
   /**
@@ -103,49 +165,102 @@ public final class ProviderLookup<T> implements Element {
    * IllegalStateException} if you try to use it beforehand.
    */
   public Provider<T> getProvider() {
-    return new ProviderWithDependencies<T>() {
-      @Override
-      public T get() {
-        Provider<T> local = delegate;
-        if (local == null) {
-          throw new IllegalStateException(
-              "This Provider cannot be used until the Injector has been created.");
-        }
-        return local.get();
-      }
+    LookupProvider<T> primary = this.primaryProvider;
+    if (primary == null) {
+      primary = new LookupProvider<>(getKey(), unwrapDelegate(delegate));
+      this.primaryProvider = primary;
+    }
+    return primary;
+  }
 
-      @Override
-      public Set<Dependency<?>> getDependencies() {
-        // We depend on Provider<T>, not T directly.  This is an important distinction
-        // for dependency analysis tools that short-circuit on providers.
-        Key<?> providerKey = getKey().ofType(Types.providerOf(getKey().getTypeLiteral().getType()));
-        return ImmutableSet.<Dependency<?>>of(Dependency.get(providerKey));
+  @Nullable
+  private static <T> Provider<T> unwrapDelegate(@Nullable Provider<T> delegate) {
+    Provider<T> current = delegate;
+    for (int depth = 0; depth < 32 && current instanceof LookupProvider; depth++) {
+      Provider<T> next = ((LookupProvider<T>) current).delegate;
+      if (next == null) {
+        break;
       }
+      current = next;
+    }
+    return current;
+  }
 
-      @Override
-      public String toString() {
-        return "Provider<" + getKey().getTypeLiteral() + ">";
+  /**
+   * Static provider wrapper so callers holding {@link #getProvider()} do not retain the enclosing
+   * {@link ProviderLookup} and its {@link #source} past injector creation.
+   */
+  private static final class LookupProvider<T> implements ProviderWithDependencies<T> {
+    private final Key<T> key;
+    @Nullable volatile Provider<T> delegate;
+
+    LookupProvider(Key<T> key, @Nullable Provider<T> delegate) {
+      this.key = key;
+      this.delegate = delegate;
+    }
+
+    @Override
+    public T get() {
+      Provider<T> local = this.delegate;
+      if (local == null) {
+        throw new IllegalStateException(
+            "This Provider cannot be used until the Injector has been created.");
       }
-    };
+      return local.get();
+    }
+
+    @Override
+    public ImmutableSet<Dependency<?>> getDependencies() {
+      // We depend on Provider<T>, not T directly.  This is an important distinction
+      // for dependency analysis tools that short-circuit on providers.
+      Key<?> providerKey = key.ofType(Types.providerOf(key.getTypeLiteral().getType()));
+      return ImmutableSet.<Dependency<?>>of(Dependency.get(providerKey));
+    }
+
+    @Override
+    public String toString() {
+      return "Provider<" + key.getTypeLiteral() + ">";
+    }
   }
 
   @Override
   public String toString() {
     return MoreObjects.toStringHelper(ProviderLookup.class)
-        .add("dependency", dependency)
+        .add("dependency", keyOrDependency)
         .add("source", Errors.convert(source))
         .toString();
   }
 
   @Override
   public boolean equals(Object obj) {
-    return obj instanceof ProviderLookup
-        && ((ProviderLookup<?>) obj).dependency.equals(dependency)
-        && ((ProviderLookup<?>) obj).source.equals(source);
+    if (!(obj instanceof ProviderLookup)) {
+      return false;
+    }
+    ProviderLookup<?> other = (ProviderLookup<?>) obj;
+    return other.source.equals(source) && sameDependency(keyOrDependency, other.keyOrDependency);
+  }
+
+  private static boolean sameDependency(Object a, Object b) {
+    if (a instanceof Key && b instanceof Key) {
+      return a.equals(b);
+    } else if (a instanceof Dependency && b instanceof Dependency) {
+      return a.equals(b);
+    } else if (a instanceof Key) {
+      Dependency<?> d = (Dependency<?>) b;
+      return d.getInjectionPoint() == null && d.getParameterIndex() == -1 && a.equals(d.getKey());
+    } else {
+      Dependency<?> d = (Dependency<?>) a;
+      return d.getInjectionPoint() == null && d.getParameterIndex() == -1 && b.equals(d.getKey());
+    }
   }
 
   @Override
   public int hashCode() {
-    return Objects.hashCode(dependency, source);
+    int depHash =
+        (keyOrDependency instanceof Dependency)
+            ? keyOrDependency.hashCode()
+            : FREESTANDING_DEPENDENCY_HASH_PREFIX + keyOrDependency.hashCode();
+    // Matches Objects.hashCode(dependency, source) without varargs array allocation.
+    return (31 + depHash) * 31 + source.hashCode();
   }
 }

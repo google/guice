@@ -98,6 +98,12 @@ public abstract class InternalContext implements AutoCloseable {
   private Dependency<?> dependency;
 
   /**
+   * The {@link ProviderToInternalFactoryAdapter} that owns {@link #dependency}, used to prevent
+   * stale outer dependencies from leaking into nested custom-scope direct-provider cache misses.
+   */
+  @Nullable private Object dependencyOwner;
+
+  /**
    * The number of times {@link #enter()} has been called + 1 for initial construction. This value
    * is decremented when {@link #close()} is called.
    */
@@ -197,6 +203,15 @@ public abstract class InternalContext implements AutoCloseable {
   }
 
   /**
+   * Returns the {@link ProviderToInternalFactoryAdapter} that set the current {@link #dependency},
+   * or {@code null} if unset or owned by an untagged caller.
+   */
+  @Nullable
+  Object getDependencyOwner() {
+    return dependencyOwner;
+  }
+
+  /**
    * Used to set the current dependency.
    *
    * <p>The currentDependency field is only used by InternalFactoryToProviderAdapter to propagate
@@ -204,18 +219,45 @@ public abstract class InternalContext implements AutoCloseable {
    */
   void setDependency(Dependency<?> dependency) {
     this.dependency = dependency;
+    this.dependencyOwner = null;
+  }
+
+  /** Sets both the current dependency and the owning scope adapter. */
+  void setDependency(@Nullable Dependency<?> dependency, @Nullable Object dependencyOwner) {
+    this.dependency = dependency;
+    this.dependencyOwner = dependencyOwner;
   }
 
   @VisibleForTesting
   static final class WithoutProxySupport extends InternalContext {
-    // Power of 2 size open addressed hash set using robin hood hashing, storing the circular
-    // factory ids.
-    private int[] table = new int[INITIAL_TABLE_SIZE];
-    // The number of elements in the table, used to determine when to resize the table.
-    private int tableSize;
+    /**
+     * Encodes both storage mode and active entry count for cycle detection. When {@code 0 <= size
+     * <= 4}, active factory IDs live inline in {@code id0..id[size - 1]} and {@link #table} (if
+     * previously allocated) is empty. When {@code size < 0}, active IDs live in {@link #table} with
+     * {@code ~size} entries ({@code size == -1} represents an empty table).
+     */
+    private int size;
+
+    private int id0;
+    private int id1;
+    private int id2;
+    private int id3;
+
+    /**
+     * Power-of-two open-addressed hash set using Robin Hood hashing to store active circular
+     * factory IDs. Lazily allocated only when construction depth exceeds 4 (or on direct table
+     * operations).
+     */
+    @Nullable private int[] table;
 
     WithoutProxySupport(Object[] toClear) {
       super(toClear);
+    }
+
+    /** Returns {@code true} if no constructions are currently active in this context. */
+    @VisibleForTesting
+    boolean isEmpty() {
+      return size == 0 || size == -1;
     }
 
     @Override
@@ -226,13 +268,50 @@ public abstract class InternalContext implements AutoCloseable {
     @Override
     <T> T tryStartConstruction(int circularFactoryId, Dependency<T> forDependency)
         throws InternalProvisionException {
-      insert(circularFactoryId, forDependency);
+      if (circularFactoryId == 0) {
+        throw new IllegalArgumentException("Invalid key: " + circularFactoryId);
+      }
+      int size = this.size;
+      if (size == 0) {
+        id0 = circularFactoryId;
+        this.size = 1;
+      } else if (size > 0) {
+        if (id0 == circularFactoryId) {
+          throwCircular(forDependency);
+        } else if (size == 1) {
+          id1 = circularFactoryId;
+          this.size = 2;
+        } else if (id1 == circularFactoryId) {
+          throwCircular(forDependency);
+        } else if (size == 2) {
+          id2 = circularFactoryId;
+          this.size = 3;
+        } else if (id2 == circularFactoryId) {
+          throwCircular(forDependency);
+        } else if (size == 3) {
+          id3 = circularFactoryId;
+          this.size = 4;
+        } else if (id3 == circularFactoryId) {
+          throwCircular(forDependency);
+        } else {
+          // Depth exceeds 4: spill inline slots into the lazy Robin Hood table and insert.
+          insert(circularFactoryId, forDependency);
+        }
+      } else {
+        insert(circularFactoryId, forDependency);
+      }
       return null;
+    }
+
+    private static void throwCircular(Dependency<?> forDependency)
+        throws InternalProvisionException {
+      throw InternalProvisionException.circularDependenciesDisabled(
+          forDependency.getKey().getTypeLiteral().getRawType());
     }
 
     @Override
     void finishConstruction(int circularFactoryId, @Nullable Object result) {
-      remove(circularFactoryId);
+      finishInlineOrRemove(circularFactoryId);
     }
 
     @Override
@@ -245,18 +324,88 @@ public abstract class InternalContext implements AutoCloseable {
 
     @Override
     void clearCurrentReference(int circularFactoryId) {
-      remove(circularFactoryId);
+      finishInlineOrRemove(circularFactoryId);
     }
 
     /**
-     * Returns the index of where the given key should be inserted, or the index where it already is
-     * if present. To tell the difference, check the value in the construction contexts array.
+     * Completes construction for {@code circularFactoryId} using an O(1) LIFO pop in inline mode,
+     * falling back to out-of-order slot removal or Robin Hood table removal.
      */
+    private void finishInlineOrRemove(int circularFactoryId) {
+      int size = this.size;
+      if (size == 1 && id0 == circularFactoryId) {
+        this.size = 0;
+      } else if (size == 2 && id1 == circularFactoryId) {
+        this.size = 1;
+      } else if (size == 3 && id2 == circularFactoryId) {
+        this.size = 2;
+      } else if (size == 4 && id3 == circularFactoryId) {
+        this.size = 3;
+      } else if (size < 0) {
+        remove(circularFactoryId);
+        if (this.size == -1) {
+          // Table is now empty (all slots are 0); return to inline mode while keeping the array
+          // allocated for reuse if construction depth exceeds 4 again in this context.
+          this.size = 0;
+        }
+      } else {
+        finishSlow(circularFactoryId, size);
+      }
+    }
+
+    /** Handles non-LIFO inline removal or throws if {@code circularFactoryId} is missing. */
+    private void finishSlow(int circularFactoryId, int size) {
+      if (size >= 2 && id0 == circularFactoryId) {
+        id0 = id1;
+        id1 = id2;
+        id2 = id3;
+        this.size = size - 1;
+      } else if (size >= 3 && id1 == circularFactoryId) {
+        id1 = id2;
+        id2 = id3;
+        this.size = size - 1;
+      } else if (size == 4 && id2 == circularFactoryId) {
+        id2 = id3;
+        this.size = 3;
+      } else {
+        throw new IllegalStateException("table corrupted, key " + circularFactoryId + " not found");
+      }
+    }
+
+    /**
+     * Transitions from inline mode ({@code size >= 0}) to Robin Hood table mode ({@code size < 0}),
+     * spilling any active inline IDs into {@link #table}.
+     */
+    private void transitionToTableMode() throws InternalProvisionException {
+      int inlineCount = this.size;
+      this.size = -1;
+      if (inlineCount >= 1) {
+        insert(id0, /* forDependency= */ null);
+      }
+      if (inlineCount >= 2) {
+        insert(id1, /* forDependency= */ null);
+      }
+      if (inlineCount >= 3) {
+        insert(id2, /* forDependency= */ null);
+      }
+      if (inlineCount >= 4) {
+        insert(id3, /* forDependency= */ null);
+      }
+    }
+
+    /** Inserts {@code key} into the Robin Hood hash table, throwing if already present. */
     void insert(int key, Dependency<?> forDependency) throws InternalProvisionException {
       if (key == 0) {
         throw new IllegalArgumentException("Invalid key: " + key);
       }
+      if (this.size >= 0) {
+        transitionToTableMode();
+      }
       int[] table = this.table;
+      if (table == null) {
+        table = new int[INITIAL_TABLE_SIZE];
+        this.table = table;
+      }
       int len = table.length;
       int index = hash(key, len);
       int c = table[index];
@@ -264,15 +413,14 @@ public abstract class InternalContext implements AutoCloseable {
       while (true) {
         if (c == 0) {
           table[index] = key;
-          int newSize = ++this.tableSize;
+          --this.size;
+          int newSize = ~this.size;
           if (newSize + (newSize >> 1) > len) {
             expandTable();
           }
           return;
-        }
-        if (c == key) {
-          throw InternalProvisionException.circularDependenciesDisabled(
-              forDependency.getKey().getTypeLiteral().getRawType());
+        } else if (c == key) {
+          throwCircular(forDependency);
         }
         // See how far is the current key from its ideal slot in the table.
         int cDistance = distance(c, index, len);
@@ -294,6 +442,9 @@ public abstract class InternalContext implements AutoCloseable {
     @VisibleForTesting
     int get(int key) {
       int[] table = this.table;
+      if (table == null) {
+        return -1;
+      }
       int len = table.length;
       int index = hash(key, len);
       int c = table[index];
@@ -319,22 +470,25 @@ public abstract class InternalContext implements AutoCloseable {
     /**
      * Removes the given key from the table.
      *
-     * <p>Returns the value associated with the key, throws if the key was not found.
+     * <p>Throws if the key was not found.
      */
     void remove(int key) {
       int[] table = this.table;
+      if (table == null) {
+        throw new IllegalStateException("table corrupted, key " + key + " not found");
+      }
       int len = table.length;
       int index = hash(key, len);
       int c = table[index];
       int distance = 0;
       while (true) {
         if (c == 0) {
-          throw new IllegalStateException("table corrupted, key" + key + " not found");
+          throw new IllegalStateException("table corrupted, key " + key + " not found");
         }
         if (c == key) {
           table[index] = 0;
           // NOTE: We don't currently resize when removing items.
-          this.tableSize--;
+          this.size++;
           // At this point we have potentially violated the robin hood invariant so we need to shift
           // following items back.
           // We shift each following item back by 1 unless it is empty or it is has a distance of
@@ -375,7 +529,7 @@ public abstract class InternalContext implements AutoCloseable {
         throw new IllegalArgumentException("Table size too large to expand: " + oldLength);
       }
       this.table = new int[newLength];
-      this.tableSize = 0;
+      this.size = -1;
       for (int k : oldTable) {
         if (k != 0) {
           insert(k, null);
@@ -388,16 +542,16 @@ public abstract class InternalContext implements AutoCloseable {
   static final class WithProxySupport extends InternalContext {
 
     // Open addressed hash table, power of 2 size using robin hood hashing.
-    // Keys are the circular factory ids
-    // Values are in the constructionContexts table stored in parallel
-    private int[] table = new int[INITIAL_TABLE_SIZE];
+    // Keys are the circular factory ids. Lazily allocated on first construction.
+    // Values are in the constructionContexts table stored in parallel.
+    @Nullable private int[] table;
 
-    // The list of construction contexts, parallel to table
+    // The list of construction contexts, parallel to table. Lazily allocated with table.
     // If the value is `null` but there is a key in the table then we are in the 'constructing'
     // state
     // If the value is not `null` then either it is a `ProxyDelegates` instance or a 'current
     // reference' which might be any other type.
-    private Object[] constructionContexts = new Object[INITIAL_TABLE_SIZE];
+    @Nullable private Object[] constructionContexts;
 
     // The number of elements in the table, used to determine when to resize the table.
     private int tableSize;
@@ -453,6 +607,12 @@ public abstract class InternalContext implements AutoCloseable {
     Object insert(int key, @Nullable Dependency<?> forDependency, @Nullable Object existing)
         throws InternalProvisionException {
       int[] table = this.table;
+      if (table == null) {
+        table = new int[INITIAL_TABLE_SIZE];
+        Object[] contexts = new Object[INITIAL_TABLE_SIZE];
+        this.table = table;
+        this.constructionContexts = contexts;
+      }
       int len = table.length;
       int index = hash(key, len);
       int c = table[index];
@@ -507,6 +667,9 @@ public abstract class InternalContext implements AutoCloseable {
     @VisibleForTesting
     int get(int key) {
       int[] table = this.table;
+      if (table == null) {
+        return -1;
+      }
       int len = table.length;
       int index = hash(key, len);
       int c = table[index];
@@ -531,6 +694,9 @@ public abstract class InternalContext implements AutoCloseable {
 
     Object remove(int key) {
       int[] table = this.table;
+      if (table == null) {
+        throw new IllegalStateException("table corrupted, key not found");
+      }
       int len = table.length;
       int index = hash(key, len);
       int c = table[index];

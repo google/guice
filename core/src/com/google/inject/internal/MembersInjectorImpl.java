@@ -41,8 +41,10 @@ class MembersInjectorImpl<T> implements MembersInjector<T> {
       InjectorImpl injector,
       TypeLiteral<T> typeLiteral,
       EncounterImpl<T> encounter,
-      ImmutableList<SingleMemberInjector> memberInjectors) {
-    memberInjectors = memberInjectors.isEmpty() ? null : memberInjectors;
+      @Nullable SingleMemberInjector[] memberInjectors) {
+    if (memberInjectors != null && memberInjectors.length == 0) {
+      memberInjectors = null;
+    }
     var userMembersInjectors =
         encounter.getMembersInjectors().isEmpty() ? null : encounter.getMembersInjectors().asList();
     var injectionListeners =
@@ -61,21 +63,21 @@ class MembersInjectorImpl<T> implements MembersInjector<T> {
           userMembersInjectors,
           injectionListeners,
           addedAspects);
+    } else {
+      return new MembersInjectorImpl<>(
+          injector,
+          typeLiteral,
+          memberInjectors,
+          userMembersInjectors,
+          injectionListeners,
+          addedAspects);
     }
-    return new MembersInjectorImpl<>(
-        injector,
-        typeLiteral,
-        memberInjectors,
-        userMembersInjectors,
-        injectionListeners,
-        addedAspects);
   }
 
   protected final TypeLiteral<T> typeLiteral;
   protected final InjectorImpl injector;
-  // a null list means empty. Since it is common for many of these lists to be empty we can save
-  // some memory lookups by representing empty as null.
-  @Nullable protected final ImmutableList<SingleMemberInjector> memberInjectors;
+  // Null means empty. Storing a compact array avoids ImmutableList wrapper overhead on every type.
+  @Nullable protected final SingleMemberInjector[] memberInjectors;
   @Nullable protected final ImmutableList<MembersInjector<? super T>> userMembersInjectors;
   @Nullable protected final ImmutableList<InjectionListener<? super T>> injectionListeners;
   @Nullable protected final ImmutableList<MethodAspect> addedAspects;
@@ -83,7 +85,7 @@ class MembersInjectorImpl<T> implements MembersInjector<T> {
   private MembersInjectorImpl(
       InjectorImpl injector,
       TypeLiteral<T> typeLiteral,
-      ImmutableList<SingleMemberInjector> memberInjectors,
+      @Nullable SingleMemberInjector[] memberInjectors,
       ImmutableList<MembersInjector<? super T>> userMembersInjectors,
       ImmutableList<InjectionListener<? super T>> injectionListeners,
       ImmutableList<MethodAspect> addedAspects) {
@@ -96,7 +98,7 @@ class MembersInjectorImpl<T> implements MembersInjector<T> {
   }
 
   public ImmutableList<SingleMemberInjector> getMemberInjectors() {
-    return memberInjectors == null ? ImmutableList.<SingleMemberInjector>of() : memberInjectors;
+    return memberInjectors == null ? ImmutableList.of() : ImmutableList.copyOf(memberInjectors);
   }
 
   @Override
@@ -113,8 +115,21 @@ class MembersInjectorImpl<T> implements MembersInjector<T> {
 
   // Exposed for use in the constructor injector.
   void injectMembers(T instance, InternalContext context) throws InternalProvisionException {
-    doInjectMembers(instance, context, /* toolableOnly= */ false);
-    notifyListeners(instance);
+    injectMembers(instance, context, /* singleUse= */ false);
+  }
+
+  /**
+   * Injects members and notifies listeners, propagating {@code singleUse} so one-shot bindings
+   * avoid generating lazy FastClasses for injected methods and skip warmup state on fields.
+   */
+  void injectMembers(T instance, InternalContext context, boolean singleUse)
+      throws InternalProvisionException {
+    doInjectMembers(instance, context, /* toolableOnly= */ false, singleUse);
+    if (singleUse) {
+      notifyListenersReflectively(instance);
+    } else {
+      notifyListeners(instance);
+    }
   }
 
   // Exposed for use in the Initializer for `toInstance` bindings.
@@ -130,11 +145,11 @@ class MembersInjectorImpl<T> implements MembersInjector<T> {
           context,
           /* dependency= */ null, // not used
           (ctx, dep) -> {
-            doInjectMembers(instance, ctx, toolableOnly);
+            doInjectMembers(instance, ctx, toolableOnly, /* singleUse= */ true);
             return instance;
           });
     } else {
-      doInjectMembers(instance, context, toolableOnly);
+      doInjectMembers(instance, context, toolableOnly, /* singleUse= */ true);
     }
 
     // TODO: We *could* notify listeners too here,
@@ -146,11 +161,15 @@ class MembersInjectorImpl<T> implements MembersInjector<T> {
     // the above callInContext could return 'true' if it injected
     // anything.)
     if (!toolableOnly) {
-      notifyListeners(instance);
+      notifyListenersReflectively(instance);
     }
   }
 
   protected void notifyListeners(T instance) throws InternalProvisionException {
+    notifyListenersReflectively(instance);
+  }
+
+  private void notifyListenersReflectively(T instance) throws InternalProvisionException {
     ImmutableList<InjectionListener<? super T>> localInjectionListeners = injectionListeners;
     if (localInjectionListeners == null) {
       // no listeners
@@ -170,13 +189,37 @@ class MembersInjectorImpl<T> implements MembersInjector<T> {
 
   protected void doInjectMembers(T t, InternalContext context, boolean toolableOnly)
       throws InternalProvisionException {
-    ImmutableList<SingleMemberInjector> localMembersInjectors = memberInjectors;
+    doInjectMembers(t, context, toolableOnly, /* singleUse= */ false);
+  }
+
+  protected void doInjectMembers(
+      T t, InternalContext context, boolean toolableOnly, boolean singleUse)
+      throws InternalProvisionException {
+    SingleMemberInjector[] localMembersInjectors = memberInjectors;
     if (localMembersInjectors != null) {
-      // optimization: use manual for/each to save allocating an iterator here
-      for (int i = 0, size = localMembersInjectors.size(); i < size; i++) {
-        SingleMemberInjector injector = localMembersInjectors.get(i);
-        if (!toolableOnly || injector.getInjectionPoint().isToolable()) {
-          injector.inject(context, t);
+      if (!toolableOnly) {
+        if (!singleUse) {
+          if (localMembersInjectors.length == 1) {
+            localMembersInjectors[0].inject(context, t);
+          } else {
+            for (SingleMemberInjector injector : localMembersInjectors) {
+              injector.inject(context, t);
+            }
+          }
+        } else {
+          for (SingleMemberInjector injector : localMembersInjectors) {
+            injector.injectSingleUse(context, t);
+          }
+        }
+      } else {
+        for (SingleMemberInjector injector : localMembersInjectors) {
+          if (injector.getInjectionPoint().isToolable()) {
+            if (singleUse) {
+              injector.injectSingleUse(context, t);
+            } else {
+              injector.inject(context, t);
+            }
+          }
         }
       }
     }
@@ -213,15 +256,17 @@ class MembersInjectorImpl<T> implements MembersInjector<T> {
   }
 
   public ImmutableSet<InjectionPoint> getInjectionPoints() {
-    ImmutableList<SingleMemberInjector> localMemberInjectors = memberInjectors;
+    SingleMemberInjector[] localMemberInjectors = memberInjectors;
     if (localMemberInjectors != null) {
-      ImmutableSet.Builder<InjectionPoint> builder = ImmutableSet.builder();
+      ImmutableSet.Builder<InjectionPoint> builder =
+          ImmutableSet.builderWithExpectedSize(localMemberInjectors.length);
       for (SingleMemberInjector memberInjector : localMemberInjectors) {
         builder.add(memberInjector.getInjectionPoint());
       }
       return builder.build();
+    } else {
+      return ImmutableSet.of();
     }
-    return ImmutableSet.of();
   }
 
   public ImmutableList<MethodAspect> getAddedAspects() {
@@ -239,7 +284,7 @@ class MembersInjectorImpl<T> implements MembersInjector<T> {
     private MethodHandleMembersInjectorImpl(
         InjectorImpl injector,
         TypeLiteral<T> typeLiteral,
-        ImmutableList<SingleMemberInjector> memberInjectors,
+        @Nullable SingleMemberInjector[] memberInjectors,
         ImmutableList<MembersInjector<? super T>> userMembersInjectors,
         ImmutableList<InjectionListener<? super T>> injectionListeners,
         ImmutableList<MethodAspect> addedAspects) {
@@ -265,7 +310,20 @@ class MembersInjectorImpl<T> implements MembersInjector<T> {
     }
 
     @Override
+    void injectMembers(T instance, InternalContext ctx, boolean singleUse)
+        throws InternalProvisionException {
+      if (!singleUse) {
+        injectMembers(instance, ctx);
+      } else {
+        super.injectMembers(instance, ctx, /* singleUse= */ true);
+      }
+    }
+
+    @Override
     protected void notifyListeners(T instance) throws InternalProvisionException {
+      if (injectionListeners == null) {
+        return;
+      }
       try {
         getNotifyListenersHandle().invokeExact((Object) instance);
       } catch (InternalProvisionException ipe) {
@@ -284,6 +342,17 @@ class MembersInjectorImpl<T> implements MembersInjector<T> {
         throw ipe;
       } catch (Throwable t) {
         throw InternalMethodHandles.sneakyThrow(t);
+      }
+    }
+
+    @Override
+    protected void doInjectMembers(
+        T instance, InternalContext context, boolean toolableOnly, boolean singleUse)
+        throws InternalProvisionException {
+      if (!singleUse) {
+        doInjectMembers(instance, context, toolableOnly);
+      } else {
+        super.doInjectMembers(instance, context, toolableOnly, /* singleUse= */ true);
       }
     }
 

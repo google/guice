@@ -20,7 +20,6 @@ import static com.google.common.collect.ImmutableListMultimap.flatteningToImmuta
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableListMultimap;
-import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import com.google.inject.ConfigurationException;
 import com.google.inject.TypeLiteral;
@@ -28,9 +27,11 @@ import com.google.inject.spi.InjectionPoint;
 import com.google.inject.spi.TypeListener;
 import com.google.inject.spi.TypeListenerBinding;
 import java.lang.reflect.Field;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map.Entry;
 import java.util.Set;
+import javax.annotation.Nullable;
 
 /**
  * Members injectors by type.
@@ -94,7 +95,7 @@ final class MembersInjectorStore {
       errors.merge(e.getErrorMessages());
       injectionPoints = e.getPartialValue();
     }
-    ImmutableList<SingleMemberInjector> injectors = getInjectors(injectionPoints, errors);
+    SingleMemberInjector[] injectors = getInjectorArray(injectionPoints, errors);
     errors.throwIfNewErrors(numErrorsBefore);
 
     EncounterImpl<T> encounter = new EncounterImpl<>(errors, injector.lookups);
@@ -116,26 +117,46 @@ final class MembersInjectorStore {
     return MembersInjectorImpl.create(injector, type, encounter, injectors);
   }
 
-  /** Returns the injectors for the specified injection points. */
-  ImmutableList<SingleMemberInjector> getInjectors(
-      Set<InjectionPoint> injectionPoints, Errors errors) {
-    List<SingleMemberInjector> injectors = Lists.newArrayList();
+  /**
+   * Returns the injectors for the specified injection points, or {@code null} if none succeeded.
+   */
+  @Nullable
+  SingleMemberInjector[] getInjectorArray(Set<InjectionPoint> injectionPoints, Errors errors) {
+    int size = injectionPoints.size();
+    if (size == 0) {
+      return null;
+    }
+    SingleMemberInjector[] array = new SingleMemberInjector[size];
+    int count = 0;
     for (InjectionPoint injectionPoint : injectionPoints) {
       try {
         Errors errorsForMember =
             injectionPoint.isOptional()
                 ? new Errors(injectionPoint)
                 : errors.withSource(injectionPoint);
-        SingleMemberInjector injector =
+        array[count] =
             injectionPoint.getMember() instanceof Field
                 ? new SingleFieldInjector(this.injector, injectionPoint, errorsForMember)
                 : new SingleMethodInjector(this.injector, injectionPoint, errorsForMember);
-        injectors.add(injector);
+        count++;
       } catch (ErrorsException ignoredForNow) {
         // ignored for now
       }
     }
-    return ImmutableList.copyOf(injectors);
+    if (count == 0) {
+      return null;
+    } else if (count == size) {
+      return array;
+    } else {
+      return Arrays.copyOf(array, count);
+    }
+  }
+
+  /** Returns the injectors for the specified injection points. */
+  ImmutableList<SingleMemberInjector> getInjectors(
+      Set<InjectionPoint> injectionPoints, Errors errors) {
+    SingleMemberInjector[] array = getInjectorArray(injectionPoints, errors);
+    return array == null ? ImmutableList.of() : ImmutableList.copyOf(array);
   }
 
   ImmutableListMultimap<TypeLiteral<?>, InjectionPoint> getAllInjectionPoints() {

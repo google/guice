@@ -293,12 +293,23 @@ public abstract class Scoping {
 
     Scope scope = scoping.getScopeInstance();
 
-    // NOTE: SingletonScope relies on the fact that we are passing a
-    // ProviderToInternalFactoryAdapter here.  If you change the type make sure to update
-    // SingletonScope as well.
-    Provider<T> scoped =
-        scope.scope(key, ProviderToInternalFactoryAdapter.create(injector, creator));
-    return InternalFactoryToScopedProviderAdapter.create(scope, scoped, source);
+    if (java.util.Objects.equals(scope, Scopes.SINGLETON)
+        && !InternalFlags.getUseMethodHandlesOption()) {
+      return InternalFactoryToScopedProviderAdapter.createFusedSingleton(
+          key, injector, creator, source);
+    } else if (scope instanceof SingletonScope) {
+      // NOTE: SingletonScope relies on the fact that we are passing a
+      // ProviderToInternalFactoryAdapter here.  If you change the type make sure to update
+      // SingletonScope as well.
+      Provider<T> scoped =
+          scope.scope(key, ProviderToInternalFactoryAdapter.create(injector, creator));
+      return InternalFactoryToScopedProviderAdapter.createForSingleton(scoped, source);
+    } else {
+      ProviderToInternalFactoryAdapter<T> unscoped =
+          ProviderToInternalFactoryAdapter.createForCustomScope(injector, creator, key);
+      Provider<T> scoped = scope.scope(key, unscoped);
+      return InternalFactoryToScopedProviderAdapter.createForCustomScope(scoped, unscoped, source);
+    }
   }
 
   /**

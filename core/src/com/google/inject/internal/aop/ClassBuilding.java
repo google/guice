@@ -240,6 +240,20 @@ public final class ClassBuilding {
     return visible;
   }
 
+  /**
+   * Returns true if the given method can be fast-invoked by a Guice FastClass.
+   *
+   * <p>Guice only fast-invokes annotated methods (such as {@code @Inject}, {@code @Provides}, or
+   * custom {@code ModuleAnnotatedMethodScanner} methods), so unannotated, bridge, and synthetic
+   * methods are excluded from generated fast-classes.
+   */
+  public static boolean canFastInvokeMethod(Method method) {
+    return !method.isBridge()
+        && !method.isSynthetic()
+        && method.getDeclaredAnnotations().length > 0
+        && canFastInvoke(method);
+  }
+
   private static boolean isPublic(Class<?> clazz) {
     return (clazz.getModifiers() & PUBLIC) != 0;
   }
@@ -252,7 +266,7 @@ public final class ClassBuilding {
     visitFastConstructors(hostClass, ctor -> glueMap.put(signature(ctor), ctor));
     visitFastMethods(hostClass, method -> glueMap.put(signature(method), method));
 
-    return new FastClass(hostClass).glue(glueMap);
+    return new FastClass(hostClass).build(glueMap);
   }
 
   /** Visit all constructors for the host class that can be fast-invoked. */
@@ -261,23 +275,29 @@ public final class ClassBuilding {
       // can fast-invoke all non-private constructors
       visitMembers(hostClass.getDeclaredConstructors(), true, visitor);
     } else {
-      // can only fast-invoke public constructors
+      // can only fast-invoke public constructors with public parameter types
       for (Constructor<?> constructor : hostClass.getConstructors()) {
-        visitor.accept(constructor);
+        if (canFastInvoke(constructor)) {
+          visitor.accept(constructor);
+        }
       }
     }
   }
 
-  /** Visit all methods declared by the host class that can be fast-invoked. */
+  /** Visit all annotated methods declared by the host class that can be fast-invoked. */
   private static void visitFastMethods(Class<?> hostClass, Consumer<Method> visitor) {
     if (hasPackageAccess()) {
-      // can fast-invoke all non-private methods declared by the class
-      visitMembers(hostClass.getDeclaredMethods(), true, visitor);
+      // can fast-invoke all non-private annotated methods declared by the class
+      for (Method method : hostClass.getDeclaredMethods()) {
+        if (canFastInvokeMethod(method)) {
+          visitor.accept(method);
+        }
+      }
     } else {
-      // can only fast-invoke public methods
+      // can only fast-invoke public annotated methods declared by this class
       for (Method method : hostClass.getMethods()) {
         // limit to those declared by this class; inherited methods have their own fast-class
-        if (hostClass == method.getDeclaringClass()) {
+        if (hostClass == method.getDeclaringClass() && canFastInvokeMethod(method)) {
           visitor.accept(method);
         }
       }

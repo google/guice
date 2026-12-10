@@ -25,6 +25,7 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.junit.Assume.assumeTrue;
@@ -1221,6 +1222,205 @@ public class ProviderMethodsTest implements Module {
     } finally {
       Logger.getLogger(Guice.class.getName()).removeHandler(fakeHandler);
     }
+  }
+
+  private static final class WeightAndEmptyModule extends AbstractModule {
+    @Override
+    protected void configure() {
+      bind(Integer.class).toInstance(50);
+      bindConstant().annotatedWith(Names.named("units")).to("Kg");
+    }
+
+    @Provides
+    @Named("weight")
+    String provideWeight(Integer count, @Named("units") String units) {
+      return count + units;
+    }
+
+    @Provides
+    @Named("empty")
+    String provideEmpty() {
+      return "empty";
+    }
+  }
+
+  private static ImmutableSet<Dependency<?>> expectedWeightDependencies()
+      throws NoSuchMethodException {
+    Method weightMethod =
+        WeightAndEmptyModule.class.getDeclaredMethod("provideWeight", Integer.class, String.class);
+    InjectionPoint weightPoint =
+        new InjectionPoint(TypeLiteral.get(WeightAndEmptyModule.class), weightMethod, false);
+    return ImmutableSet.of(
+        new Dependency<Integer>(weightPoint, Key.get(Integer.class), false, 0),
+        new Dependency<String>(weightPoint, Key.get(String.class, Names.named("units")), false, 1));
+  }
+
+  private static ProviderInstanceBinding<?> findProviderBinding(
+      List<Element> elements, Key<?> targetKey) {
+    for (Element element : elements) {
+      if (element instanceof ProviderInstanceBinding) {
+        ProviderInstanceBinding<?> binding = (ProviderInstanceBinding<?>) element;
+        if (binding.getKey().equals(targetKey)) {
+          return binding;
+        }
+      }
+    }
+    throw new AssertionError("Missing ProviderInstanceBinding for " + targetKey);
+  }
+
+  @Test
+  public void testProviderMethodDependencies_preInitElements_returnsDependenciesInOrder()
+      throws Exception {
+    List<Element> elements = Elements.getElements(new WeightAndEmptyModule());
+    ProviderInstanceBinding<?> preInitWeight =
+        findProviderBinding(elements, Key.get(String.class, Names.named("weight")));
+
+    assertThat(preInitWeight.getDependencies())
+        .containsExactlyElementsIn(expectedWeightDependencies())
+        .inOrder();
+  }
+
+  @Test
+  public void testProviderMethodDependencies_zeroArgPreInit_isEmpty() {
+    List<Element> elements = Elements.getElements(new WeightAndEmptyModule());
+    ProviderInstanceBinding<?> preInitEmpty =
+        findProviderBinding(elements, Key.get(String.class, Names.named("empty")));
+
+    assertThat(preInitEmpty.getDependencies()).isEmpty();
+  }
+
+  @Test
+  public void testProviderMethodDependencies_zeroArgPostInit_isEmpty() {
+    Injector productionInjector =
+        Guice.createInjector(Stage.PRODUCTION, new WeightAndEmptyModule());
+    ProviderInstanceBinding<?> emptyBinding =
+        (ProviderInstanceBinding<?>)
+            productionInjector.getBinding(Key.get(String.class, Names.named("empty")));
+
+    assertThat(emptyBinding.getDependencies()).isEmpty();
+  }
+
+  @Test
+  public void testProviderMethodDependencies_stageTool_reconstructsDependencies() throws Exception {
+    List<Element> elements = Elements.getElements(new WeightAndEmptyModule());
+    Injector toolInjector = Guice.createInjector(Stage.TOOL, Elements.getModule(elements));
+
+    assertThat(
+            ((ProviderInstanceBinding<?>)
+                    toolInjector.getBinding(Key.get(String.class, Names.named("weight"))))
+                .getDependencies())
+        .containsExactlyElementsIn(expectedWeightDependencies())
+        .inOrder();
+    assertThat(
+            ((ProviderInstanceBinding<?>)
+                    toolInjector.getBinding(Key.get(String.class, Names.named("empty"))))
+                .getDependencies())
+        .isEmpty();
+  }
+
+  @Test
+  public void
+      testProviderMethodDependencies_reusedElementsAfterToolStage_preservesDependenciesAndProvides()
+          throws Exception {
+    List<Element> elements = Elements.getElements(new WeightAndEmptyModule());
+    Guice.createInjector(Stage.TOOL, Elements.getModule(elements));
+
+    Injector reusedElementsInjector = Guice.createInjector(Elements.getModule(elements));
+
+    assertThat(
+            ((ProviderInstanceBinding<?>)
+                    reusedElementsInjector.getBinding(Key.get(String.class, Names.named("weight"))))
+                .getDependencies())
+        .containsExactlyElementsIn(expectedWeightDependencies())
+        .inOrder();
+    assertThat(
+            ((ProviderInstanceBinding<?>)
+                    reusedElementsInjector.getBinding(Key.get(String.class, Names.named("empty"))))
+                .getDependencies())
+        .isEmpty();
+    assertThat(reusedElementsInjector.getInstance(Key.get(String.class, Names.named("weight"))))
+        .isEqualTo("50Kg");
+  }
+
+  @Test
+  public void testProviderMethodDependencies_stageProduction_reconstructsDependenciesAndProvides()
+      throws Exception {
+    Injector productionInjector =
+        Guice.createInjector(Stage.PRODUCTION, new WeightAndEmptyModule());
+
+    assertThat(
+            ((ProviderInstanceBinding<?>)
+                    productionInjector.getBinding(Key.get(String.class, Names.named("weight"))))
+                .getDependencies())
+        .containsExactlyElementsIn(expectedWeightDependencies())
+        .inOrder();
+    assertThat(productionInjector.getInstance(Key.get(String.class, Names.named("weight"))))
+        .isEqualTo("50Kg");
+  }
+
+  @Test
+  public void testProviderMethodDependencies_preservedWhenInitializationFails() throws Exception {
+    Module failingModule =
+        new AbstractModule() {
+          @Provides
+          @Named("broken")
+          String provideBroken(@Named("missing") String missing) {
+            return missing;
+          }
+        };
+
+    List<Element> elements = Elements.getElements(failingModule);
+    ProviderInstanceBinding<?> elementBinding =
+        (ProviderInstanceBinding<?>) Iterables.getOnlyElement(elements);
+    Set<Dependency<?>> beforeFailure = elementBinding.getDependencies();
+    assertThat(beforeFailure).hasSize(1);
+
+    Module elementsModule = Elements.getModule(elements);
+    CreationException expected =
+        assertThrows(CreationException.class, () -> Guice.createInjector(elementsModule));
+    assertContains(expected.getMessage(), "No implementation for String annotated with @Named");
+
+    assertThat(elementBinding.getDependencies()).containsExactlyElementsIn(beforeFailure).inOrder();
+  }
+
+  @Test
+  public void testProviderMethodDependencies_duplicateParameterKeys_preservesBothDependencies()
+      throws Exception {
+    Module duplicateParamsModule =
+        new AbstractModule() {
+          @Provides
+          @Named("same")
+          Integer provideSame() {
+            return 21;
+          }
+
+          @Provides
+          @Named("combined")
+          String provideCombined(@Named("same") Integer first, @Named("same") Integer second) {
+            return first + ":" + second;
+          }
+        };
+
+    Method method =
+        duplicateParamsModule
+            .getClass()
+            .getDeclaredMethod("provideCombined", Integer.class, Integer.class);
+    InjectionPoint point =
+        new InjectionPoint(TypeLiteral.get(duplicateParamsModule.getClass()), method, false);
+    Key<Integer> sameKey = Key.get(Integer.class, Names.named("same"));
+    ImmutableSet<Dependency<?>> expectedDeps =
+        ImmutableSet.of(
+            new Dependency<Integer>(point, sameKey, false, 0),
+            new Dependency<Integer>(point, sameKey, false, 1));
+
+    Injector injector = Guice.createInjector(Stage.PRODUCTION, duplicateParamsModule);
+    ProviderInstanceBinding<?> binding =
+        (ProviderInstanceBinding<?>)
+            injector.getBinding(Key.get(String.class, Names.named("combined")));
+
+    assertThat(binding.getDependencies()).containsExactlyElementsIn(expectedDeps).inOrder();
+    assertThat(injector.getInstance(Key.get(String.class, Names.named("combined"))))
+        .isEqualTo("21:21");
   }
 
   @Retention(RetentionPolicy.RUNTIME)

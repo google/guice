@@ -16,6 +16,8 @@
 
 package com.google.inject.internal;
 
+import javax.annotation.Nullable;
+
 /**
  * Holds a reference that requires initialization to be performed before it can be used.
  *
@@ -25,4 +27,10 @@ interface Initializable<T> {
 
   /** Ensures the reference is initialized, then returns it. */
   T get(InternalContext context) throws InternalProvisionException;
+
+  /** Returns the initialized instance immediately if already ready, or {@code null} otherwise. */
+  @Nullable
+  default T getIfReady() {
+    return null;
+  }
 }

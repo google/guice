@@ -62,6 +62,7 @@ import com.google.inject.multibindings.OptionalBinder;
 import com.google.inject.util.Modules;
 import java.lang.annotation.Annotation;
 import java.lang.reflect.Method;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
@@ -69,6 +70,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import javax.annotation.Nullable;
 import org.aopalliance.intercept.MethodInterceptor;
 
 /**
@@ -114,14 +116,23 @@ public final class Elements {
     for (Module module : modules) {
       binder.install(module);
     }
+    // Snapshot pre-scan private binders so private modules installed during scanning are not
+    // scanned, while still being tracked for cleanup in releaseInternalState().
+    int preScanPrivateBinders = binder.privateBinders.size();
     binder.scanForAnnotatedMethods();
-    for (RecordingBinder child : binder.privateBindersForScanning) {
-      child.scanForAnnotatedMethods();
+    for (int i = 0; i < preScanPrivateBinders; i++) {
+      binder.privateBinders.get(i).scanForAnnotatedMethods();
     }
     binder.permitMapConstruction.finish();
     // Free the memory consumed by the stack trace elements cache
     StackTraceElements.clearCache();
-    return Collections.unmodifiableList(binder.elements);
+    // Snapshot the returned element list before clearing RecordingBinder's build-only state so any
+    // leaked Binder reference (including skipSources/withSource clones) cannot retain modules,
+    // scanners, or pre-processed elements past injector creation. Each child PrivateElementsImpl is
+    // frozen first so PrivateElements.getElements() and getExposedKeys() stay intact.
+    List<Element> result = Collections.unmodifiableList(new ArrayList<>(binder.elements));
+    binder.releaseInternalState();
+    return result;
   }
 
   /** Returns a list of the top-level modules installed by the input {@code module}. */
@@ -210,6 +221,12 @@ public final class Elements {
         SourceProvider.DEFAULT_INSTANCE.plusSkippedClasses(
             CLASSES_TO_SKIP.toArray(new Class<?>[0]));
 
+    // Fallback ModuleSource assigned to shared ActiveModuleSource holders during
+    // releaseInternalState() so leaked clones/scanners drop ModuleSource and PermitMap references
+    // without breaking ElementSource construction, while uninitialized/root binders stay fail-fast.
+    private static final ModuleSource RELEASED_MODULE_SOURCE =
+        new ModuleSource(Elements.class, /* permitMap= */ null);
+
     private final Stage stage;
     private final Map<Module, ModuleInfo> modules;
     private final List<Element> elements;
@@ -219,25 +236,69 @@ public final class Elements {
     /** The binder where exposed bindings will be created */
     private final RecordingBinder parent;
 
-    private final PrivateElementsImpl privateElements;
-    /** All children private binders, so we can scan through them. */
-    private final List<RecordingBinder> privateBindersForScanning;
+    /**
+     * Mutable holder for a private binder's {@link PrivateElementsImpl}, shared across {@code
+     * skipSources}/{@code withSource} clones so {@link RecordingBinder#releaseInternalState()}
+     * disconnects {@link PrivateElementsImpl} (and its frozen elements/child injector) from all
+     * clones at once.
+     */
+    private static final class PrivateElementsRef {
+      PrivateElementsImpl value;
+
+      PrivateElementsRef(PrivateElementsImpl value) {
+        this.value = value;
+      }
+    }
+
+    private final PrivateElementsRef privateElements;
+
+    /**
+     * All child private binders, so we can scan pre-scan children and release build-only state on
+     * all of them (including any created during module scanning).
+     */
+    private final List<RecordingBinder> privateBinders;
 
     private final BindingSourceRestriction.PermitMapConstruction permitMapConstruction;
 
+    /**
+     * Mutable holder for a module activation's {@link ModuleSource}, shared with {@code
+     * skipSources}/{@code withSource}/{@code withTrustedSource} clones created during that
+     * activation so {@link RecordingBinder#releaseInternalState()} clears {@link ModuleSource}
+     * references across clones as well without overwriting an outer clone's source when entering a
+     * child module.
+     */
+    private static final class ActiveModuleSource {
+      ModuleSource value;
+
+      ActiveModuleSource(ModuleSource value) {
+        this.value = value;
+      }
+    }
+
     /** The current modules stack */
-    protected ModuleSource moduleSource = null;
+    private ActiveModuleSource activeModuleSource = null;
+
+    private final List<ActiveModuleSource> activeModuleSources;
 
     /**
-     * The current scanner.
-     *
-     * <p>Note that scanners cannot nest, ie. a scanner cannot install a module that requires
-     * scanning - except the built-in @Provides* methods. The built-in scanner isn't tracked by this
-     * variable, only custom scanners are.
+     * Mutable scanner state shared across a {@link RecordingBinder}, its {@code skipSources}/{@code
+     * withSource} clones, and its private children so {@link
+     * RecordingBinder#releaseInternalState()} clears scanner references for all clones at once.
      */
-    private ModuleAnnotatedMethodScanner scannerSource = null;
+    private static final class ScanState {
+      /**
+       * The current scanner.
+       *
+       * <p>Note that scanners cannot nest, ie. a scanner cannot install a module that requires
+       * scanning - except the built-in {@code @Provides*} methods. The built-in scanner isn't
+       * tracked by this variable, only custom scanners are.
+       */
+      ModuleAnnotatedMethodScanner scannerSource = null;
 
-    private ModuleAnnotatedMethodScanner currentScanner = null;
+      ModuleAnnotatedMethodScanner currentScanner = null;
+    }
+
+    private final ScanState scanState;
     private boolean trustedSource = false;
 
     private RecordingBinder(Stage stage) {
@@ -249,8 +310,10 @@ public final class Elements {
       this.sourceProvider = DEFAULT_SOURCE_PROVIDER;
       this.parent = null;
       this.privateElements = null;
-      this.privateBindersForScanning = Lists.newArrayList();
+      this.privateBinders = Lists.newArrayList();
+      this.activeModuleSources = Lists.newArrayList();
       this.permitMapConstruction = new BindingSourceRestriction.PermitMapConstruction();
+      this.scanState = new ScanState();
     }
 
     /** Creates a recording binder that's backed by {@code prototype}. */
@@ -265,16 +328,16 @@ public final class Elements {
       this.modules = prototype.modules;
       this.elements = prototype.elements;
       this.scanners = prototype.scanners;
-      this.currentScanner = prototype.currentScanner;
       this.source = source;
       this.trustedSource = trustedSource;
-      this.moduleSource = prototype.moduleSource;
+      this.activeModuleSource = prototype.activeModuleSource;
+      this.activeModuleSources = prototype.activeModuleSources;
       this.sourceProvider = sourceProvider;
       this.parent = prototype.parent;
       this.privateElements = prototype.privateElements;
-      this.privateBindersForScanning = prototype.privateBindersForScanning;
+      this.privateBinders = prototype.privateBinders;
       this.permitMapConstruction = prototype.permitMapConstruction;
-      this.scannerSource = prototype.scannerSource;
+      this.scanState = prototype.scanState;
     }
 
     /** Creates a private recording binder. */
@@ -282,16 +345,16 @@ public final class Elements {
       this.stage = parent.stage;
       this.modules = Maps.newLinkedHashMap();
       this.scanners = Sets.newLinkedHashSet();
-      this.currentScanner = parent.currentScanner;
       this.elements = privateElements.getElementsMutable();
       this.source = parent.source;
-      this.moduleSource = parent.moduleSource;
+      this.activeModuleSource = parent.activeModuleSource;
+      this.activeModuleSources = parent.activeModuleSources;
       this.sourceProvider = parent.sourceProvider;
       this.parent = parent;
-      this.privateElements = privateElements;
-      this.privateBindersForScanning = parent.privateBindersForScanning;
+      this.privateElements = new PrivateElementsRef(privateElements);
+      this.privateBinders = parent.privateBinders;
       this.permitMapConstruction = parent.permitMapConstruction;
-      this.scannerSource = parent.scannerSource;
+      this.scanState = parent.scanState;
     }
 
     @Override
@@ -371,9 +434,9 @@ public final class Elements {
           continue;
         }
         for (ModuleAnnotatedMethodScanner scanner : scanners) {
-          currentScanner = scanner;
-          moduleSource = entry.getValue().moduleSource;
-          permitMapConstruction.restoreCurrentModulePermits(moduleSource);
+          scanState.currentScanner = scanner;
+          setCurrentModuleSource(entry.getValue().moduleSource);
+          permitMapConstruction.restoreCurrentModulePermits(currentModuleSource());
           try {
             install(ProviderMethodsModule.forModule(module, scanner));
           } catch (RuntimeException e) {
@@ -386,7 +449,8 @@ public final class Elements {
           }
         }
       }
-      moduleSource = null;
+      scanState.currentScanner = null;
+      activeModuleSource = null;
     }
 
     @Override
@@ -397,13 +461,16 @@ public final class Elements {
       }
       // Whether the module installed is a ProviderMethodModule for a custom scanner.
       boolean customScanner = false;
+      ModuleAnnotatedMethodScanner previousScannerSource = null;
+      ActiveModuleSource previousModuleSource = activeModuleSource;
       Class<?> newModuleClass = null;
       RecordingBinder binder = this;
       // Update the module source for the new module
       if (module instanceof ProviderMethodsModule) {
         ProviderMethodsModule providerMethodsModule = (ProviderMethodsModule) module;
         if (!providerMethodsModule.isScanningBuiltInProvidesMethods()) {
-          scannerSource = providerMethodsModule.getScanner();
+          previousScannerSource = scanState.scannerSource;
+          scanState.scannerSource = providerMethodsModule.getScanner();
           customScanner = true;
         }
         // There are two reason's we'd want to get the module source in a ProviderMethodsModule.
@@ -411,8 +478,9 @@ public final class Elements {
         // bindings.  If they install the module at a top-level, then moduleSource can be null.
         // Also, if they pass something other than 'this' to it, we'd have the wrong source.
         Class<?> delegateClass = providerMethodsModule.getDelegateModuleClass();
-        if (moduleSource == null
-            || !moduleSource.getModuleClassName().equals(delegateClass.getName())) {
+        ModuleSource currentSource = currentModuleSource();
+        if (currentSource == null
+            || !currentSource.getModuleClassName().equals(delegateClass.getName())) {
           newModuleClass = delegateClass;
         }
       } else {
@@ -422,19 +490,21 @@ public final class Elements {
         newModuleClass = module.getClass();
       }
       if (newModuleClass != null) {
-        moduleSource = getModuleSource(newModuleClass);
-        permitMapConstruction.pushModule(newModuleClass, moduleSource);
+        ModuleSource pushedSource = getModuleSource(newModuleClass);
+        setCurrentModuleSource(pushedSource);
+        permitMapConstruction.pushModule(newModuleClass, pushedSource);
       }
       boolean skipScanning = false;
+      ModuleSource configuredModuleSource = currentModuleSource();
       if (module instanceof PrivateModule) {
         binder = (RecordingBinder) binder.newPrivateBinder();
         // Store the module in the private binder too so we scan for it.
-        binder.modules.put(module, new ModuleInfo(moduleSource, false));
+        binder.modules.put(module, new ModuleInfo(configuredModuleSource, false));
         skipScanning = true; // don't scan this module in the parent's module set.
       }
       // Always store this in the parent binder (even if it was a private module)
       // so that we know not to process it again, and so that scanners inherit down.
-      modules.put(module, new ModuleInfo(moduleSource, skipScanning));
+      modules.put(module, new ModuleInfo(configuredModuleSource, skipScanning));
       try {
         module.configure(binder);
       } catch (RuntimeException e) {
@@ -448,7 +518,7 @@ public final class Elements {
       binder.install(ProviderMethodsModule.forModule(module));
       // We are done with this module, so undo module source change
       if (newModuleClass != null) {
-        moduleSource = moduleSource.getParent();
+        activeModuleSource = previousModuleSource;
         permitMapConstruction.popModule();
       }
       // Only wipe the scannerSource once custom scanner installation is finished. This way all
@@ -456,7 +526,7 @@ public final class Elements {
       // bindings created by the built-in scanner scanning @Provides* methods in modules installed
       // by the custom scanner.
       if (customScanner) {
-        scannerSource = null;
+        scanState.scannerSource = previousScannerSource;
       }
     }
 
@@ -468,7 +538,7 @@ public final class Elements {
           addError(
               "Scanner %s is installing a module with %s method. Installing modules with custom "
                   + "provides methods from a ModuleAnnotatedMethodScanner is not supported.",
-              currentScanner, method.getAnnotation().annotationType().getCanonicalName());
+              scanState.currentScanner, method.getAnnotation().annotationType().getCanonicalName());
         }
       }
     }
@@ -532,7 +602,9 @@ public final class Elements {
 
     @Override
     public <T> Provider<T> getProvider(final Key<T> key) {
-      return getProvider(Dependency.get(key));
+      final ProviderLookup<T> element = new ProviderLookup<>(getElementSource(), key);
+      elements.add(element);
+      return element.getProvider();
     }
 
     @Override
@@ -585,10 +657,9 @@ public final class Elements {
       PrivateElementsImpl privateElements = new PrivateElementsImpl(getElementSource());
       RecordingBinder binder = new RecordingBinder(this, privateElements);
       elements.add(privateElements);
-      // Don't want to scan private modules installed by scanners.
-      if (!moduleScanning()) {
-        privateBindersForScanning.add(binder);
-      }
+      // Always track private binders for releaseInternalState(); getElements() snapshots the
+      // pre-scan count so private modules installed by scanners are not scanned.
+      privateBinders.add(binder);
       return binder;
     }
 
@@ -618,7 +689,7 @@ public final class Elements {
         addError(
             "Attempting to register ModuleAnnotatedMethodScanner %s from scanner %s. Scanners are"
                 + " not allowed to register other scanners.",
-            currentScanner, scanner);
+            scanState.currentScanner, scanner);
         return;
       }
       scanners.add(scanner);
@@ -641,7 +712,9 @@ public final class Elements {
     }
 
     private <T> AnnotatedElementBuilder exposeInternal(Key<T> key) {
-      if (privateElements == null) {
+      PrivateElementsImpl targetPrivateElements =
+          privateElements == null ? null : privateElements.value;
+      if (targetPrivateElements == null) {
         addError(
             "Cannot expose %s on a standard binder. "
                 + "Exposed bindings are only applicable to private binders.",
@@ -657,15 +730,27 @@ public final class Elements {
 
       ExposureBuilder<T> builder =
           new ExposureBuilder<T>(this, getElementSource(), MoreTypes.canonicalizeKey(key));
-      privateElements.addExposureBuilder(builder);
+      targetPrivateElements.addExposureBuilder(builder);
       return builder;
     }
 
+    @Nullable
+    ModuleSource currentModuleSource() {
+      return activeModuleSource == null ? null : activeModuleSource.value;
+    }
+
+    final void setCurrentModuleSource(ModuleSource moduleSource) {
+      ActiveModuleSource ref = new ActiveModuleSource(moduleSource);
+      activeModuleSources.add(ref);
+      this.activeModuleSource = ref;
+    }
+
     protected ModuleSource getModuleSource(Class<?> module) {
-      if (moduleSource == null) {
+      ModuleSource current = currentModuleSource();
+      if (current == null) {
         return new ModuleSource(module, permitMapConstruction.getPermitMap());
       }
-      return moduleSource.createChild(module);
+      return current.createChild(module);
     }
 
     private ElementSource getElementSource() {
@@ -673,6 +758,7 @@ public final class Elements {
       ElementSource originalSource = null;
       // The element declaring source
       Object declaringSource = source;
+      ModuleSource currentModuleSource = currentModuleSource();
       if (declaringSource instanceof ElementSource) {
         originalSource = (ElementSource) declaringSource;
         declaringSource = originalSource.getDeclaringSource();
@@ -693,17 +779,60 @@ public final class Elements {
           }
         } else {
           // As neither 'declaring source' nor 'call stack' is available use 'module source'
-          declaringSource = sourceProvider.getFromClassNames(moduleSource.getModuleClassNames());
+          declaringSource =
+              sourceProvider.getFromClassNames(currentModuleSource.getModuleClassNames());
         }
       }
       // Build the binding call stack
       return new ElementSource(
-          originalSource, trustedSource, declaringSource, moduleSource, scannerSource);
+          originalSource,
+          trustedSource,
+          declaringSource,
+          currentModuleSource,
+          scanState.scannerSource);
     }
 
     /** Returns if the binder is in the module scanning phase. */
     private boolean moduleScanning() {
-      return currentScanner != null;
+      return scanState.currentScanner != null;
+    }
+
+    /**
+     * Releases build-only collections and references after {@link Elements#getElements} finishes so
+     * any leaked {@link Binder} reference (including {@code skipSources}/{@code withSource} clones
+     * that share these collections) cannot retain modules, scanners, or pre-processed elements.
+     */
+    private void releaseInternalState() {
+      for (RecordingBinder child : privateBinders) {
+        // Freeze PrivateElementsImpl before clearing child.elements and detaching the shared
+        // PrivateElementsRef so PrivateElements retains its ImmutableList snapshot and drops
+        // ExposureBuilder -> Binder references while leaked PrivateBinders cannot pin it.
+        PrivateElementsImpl childPrivateElements = child.privateElements.value;
+        var unusedElements = childPrivateElements.getElements();
+        var unusedExposedKeys = childPrivateElements.getExposedKeys();
+        child.privateElements.value = null;
+        child.modules.clear();
+        child.scanners.clear();
+        clearList(child.elements);
+      }
+      for (ActiveModuleSource moduleSourceRef : activeModuleSources) {
+        moduleSourceRef.value = RELEASED_MODULE_SOURCE;
+      }
+      clearList(activeModuleSources);
+      clearList(privateBinders);
+      modules.clear();
+      scanners.clear();
+      activeModuleSource = null;
+      scanState.currentScanner = null;
+      scanState.scannerSource = null;
+      clearList(elements);
+    }
+
+    private static void clearList(List<?> list) {
+      list.clear();
+      if (list instanceof ArrayList) {
+        ((ArrayList<?>) list).trimToSize();
+      }
     }
 
     @Override
@@ -726,7 +855,7 @@ public final class Elements {
       // which require a moduleSource. The result of the bind(..)
       // calls are thrown away, but they still need to be processed
       // to discover any of the install(..) calls.
-      moduleSource = getModuleSource(module.getClass());
+      setCurrentModuleSource(getModuleSource(module.getClass()));
       module.configure(this);
     }
 

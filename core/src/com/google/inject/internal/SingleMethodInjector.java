@@ -20,9 +20,13 @@ import static com.google.inject.internal.InternalMethodHandles.BIFUNCTION_APPLY_
 import static com.google.inject.internal.InternalMethodHandles.castReturnTo;
 import static java.lang.invoke.MethodType.methodType;
 
+import com.google.inject.internal.SingleParameterInjector.FastInvokeKind;
+import com.google.inject.internal.aop.ClassBuilding;
+import com.google.inject.internal.aop.FastInvoker;
 import com.google.inject.spi.InjectionPoint;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
+import java.lang.reflect.InaccessibleObjectException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -43,15 +47,63 @@ final class SingleMethodInjector implements SingleMemberInjector {
     parameterInjectors = injector.getParametersInjectors(injectionPoint.getDependencies(), errors);
   }
 
-  /** Invokes a method. */
-  private interface MethodInvoker {
-    Object invoke(Object target, Object... parameters)
+  /**
+   * Invokes an injectable method.
+   *
+   * <p>Modeled as an abstract class rather than an interface so hot {@link #invoke(Object,
+   * InternalContext, SingleParameterInjector[], InjectionPoint)} calls use {@code invokevirtual}
+   * instead of megamorphic {@code invokeinterface} dispatch.
+   */
+  private abstract static class MethodInvoker {
+    abstract Object invoke(Object target, Object... parameters)
         throws IllegalAccessException, InvocationTargetException;
+
+    void invoke(
+        Object target,
+        InternalContext context,
+        SingleParameterInjector<?>[] parameterInjectors,
+        InjectionPoint injectionPoint)
+        throws InternalProvisionException {
+      Object[] parameters = SingleParameterInjector.getAll(context, parameterInjectors);
+      try {
+        Object unused = invoke(target, parameters);
+      } catch (IllegalAccessException e) {
+        throw new AssertionError(e); // a security manager is blocking us, we're hosed
+      } catch (InvocationTargetException userException) {
+        Throwable cause =
+            userException.getCause() != null ? userException.getCause() : userException;
+        throw InternalProvisionException.errorInjectingMethod(cause).addSource(injectionPoint);
+      }
+    }
+
+    Object invokeSingleUse(Object target, Object... parameters)
+        throws IllegalAccessException, InvocationTargetException {
+      return invoke(target, parameters);
+    }
+
+    void invokeSingleUse(
+        Object target,
+        InternalContext context,
+        SingleParameterInjector<?>[] parameterInjectors,
+        InjectionPoint injectionPoint)
+        throws InternalProvisionException {
+      Object[] parameters = SingleParameterInjector.getAll(context, parameterInjectors);
+      try {
+        Object unused = invokeSingleUse(target, parameters);
+      } catch (IllegalAccessException e) {
+        throw new AssertionError(e); // a security manager is blocking us, we're hosed
+      } catch (InvocationTargetException userException) {
+        Throwable cause =
+            userException.getCause() != null ? userException.getCause() : userException;
+        throw InternalProvisionException.errorInjectingMethod(cause).addSource(injectionPoint);
+      }
+    }
 
     /**
      * Returns a method handle for the injection with the signature (Object, InternalContext)->void.
      */
-    MethodHandle getInjectHandle(LinkageContext linkageContext, MethodHandle[] parameterHandles);
+    abstract MethodHandle getInjectHandle(
+        LinkageContext linkageContext, MethodHandle[] parameterHandles);
   }
 
   private MethodInvoker createMethodInvoker(final Method method) {
@@ -113,66 +165,11 @@ final class SingleMethodInjector implements SingleMemberInjector {
         };
       }
     }
-    if (InternalFlags.isBytecodeGenEnabled()) {
-      try {
-        BiFunction<Object, Object[], Object> fastMethod = BytecodeGen.fastMethod(method);
-        if (fastMethod != null) {
-          // (Object receiver, Object[]) -> void
-          MethodHandle fastMethodHandle;
-          if (InternalFlags.getUseMethodHandlesOption()) {
-            var handle =
-                BIFUNCTION_APPLY_HANDLE
-                    .bindTo(fastMethod)
-                    // Cast the first parameter to `Object[]`
-                    .asType(methodType(Object.class, Object[].class, Object.class));
-            handle = InternalMethodHandles.dropReturn(handle);
-            // Swap so the receiver is first
-            handle =
-                MethodHandles.permuteArguments(
-                    handle,
-                    methodType(void.class, Object.class, InternalContext.class),
-                    new int[] {1, 0});
-            fastMethodHandle = handle;
-          } else {
-            fastMethodHandle = null;
-          }
-          return new MethodInvoker() {
-            @Override
-            public Object invoke(Object target, Object... parameters)
-                throws InvocationTargetException {
-              try {
-                return fastMethod.apply(target, parameters);
-              } catch (Throwable e) {
-                throw new InvocationTargetException(e); // match JDK reflection behaviour
-              }
-            }
-
-            @Override
-            public MethodHandle getInjectHandle(
-                LinkageContext linkageContext, MethodHandle[] parameterHandles) {
-              // Invoke the handle with the parameters.
-              // The signature is now:
-              // (InternalContext, Object reciever)-R
-              var handle =
-                  InternalMethodHandles.catchErrorInMethodAndRethrowWithSource(
-                      fastMethodHandle, injectionPoint);
-              handle =
-                  MethodHandles.filterArguments(
-                      handle, 1, InternalMethodHandles.buildObjectArrayFactory(parameterHandles));
-              return handle;
-            }
-          };
-        }
-      } catch (Exception | LinkageError e) {
-        /* fall-through */
-      }
+    if (InternalFlags.isBytecodeGenEnabled() && ClassBuilding.canFastInvokeMethod(method)) {
+      return new LazyFastClassMethodInvoker(method, injectionPoint);
     }
 
-    int modifiers = method.getModifiers();
-    if (!Modifier.isPublic(modifiers)
-        || !Modifier.isPublic(method.getDeclaringClass().getModifiers())) {
-      method.setAccessible(true);
-    }
+    BytecodeGen.setAccessibleIfNonPublic(method);
     return new MethodInvoker() {
       @Override
       public Object invoke(Object target, Object... parameters)
@@ -207,15 +204,121 @@ final class SingleMethodInjector implements SingleMemberInjector {
 
   @Override
   public void inject(InternalContext context, Object o) throws InternalProvisionException {
-    Object[] parameters = SingleParameterInjector.getAll(context, parameterInjectors);
+    methodInvoker.invoke(o, context, parameterInjectors, injectionPoint);
+  }
 
-    try {
-      var unused = methodInvoker.invoke(o, parameters);
-    } catch (IllegalAccessException e) {
-      throw new AssertionError(e); // a security manager is blocking us, we're hosed
-    } catch (InvocationTargetException userException) {
-      Throwable cause = userException.getCause() != null ? userException.getCause() : userException;
-      throw InternalProvisionException.errorInjectingMethod(cause).addSource(injectionPoint);
+  @Override
+  public void injectSingleUse(InternalContext context, Object o) throws InternalProvisionException {
+    methodInvoker.invokeSingleUse(o, context, parameterInjectors, injectionPoint);
+  }
+
+  /**
+   * A {@link MethodInvoker} that lazily generates a FastClass on first non-single-use invocation
+   * (using {@link FastInvoker} zero-array dispatch for 0..6 arguments when supported), uses
+   * reflection for one-shot invocations while uninitialized, and falls back to reflection if
+   * FastClass generation is unavailable.
+   */
+  private static final class LazyFastClassMethodInvoker extends MethodInvoker {
+    private final Method method;
+    private final InjectionPoint injectionPoint;
+    private volatile BiFunction<Object, Object[], Object> fastMethod;
+
+    LazyFastClassMethodInvoker(Method method, InjectionPoint injectionPoint) {
+      this.method = method;
+      this.injectionPoint = injectionPoint;
+    }
+
+    private BiFunction<Object, Object[], Object> resolveFastMethod() {
+      BiFunction<Object, Object[], Object> fn = this.fastMethod;
+      if (fn == null) {
+        fn = BytecodeGen.resolveFastMemberOrFallback(method);
+        this.fastMethod = fn;
+      }
+      return fn;
+    }
+
+    @Override
+    Object invoke(Object target, Object... parameters)
+        throws IllegalAccessException, InvocationTargetException {
+      BiFunction<Object, Object[], Object> fn = resolveFastMethod();
+      if (BytecodeGen.isReflectionFallback(fn)) {
+        return method.invoke(target, parameters);
+      } else {
+        try {
+          return fn.apply(target, parameters);
+        } catch (Throwable e) {
+          throw new InvocationTargetException(e); // match JDK reflection behaviour
+        }
+      }
+    }
+
+    @Override
+    void invoke(
+        Object target,
+        InternalContext context,
+        SingleParameterInjector<?>[] parameterInjectors,
+        InjectionPoint unusedInjectionPoint)
+        throws InternalProvisionException {
+      BiFunction<Object, Object[], Object> fn = resolveFastMethod();
+      if (fn instanceof FastInvoker) {
+        Object unused =
+            SingleParameterInjector.invokeFast(
+                (FastInvoker) fn,
+                target,
+                context,
+                parameterInjectors,
+                FastInvokeKind.METHOD,
+                injectionPoint);
+      } else {
+        super.invoke(target, context, parameterInjectors, injectionPoint);
+      }
+    }
+
+    @Override
+    Object invokeSingleUse(Object target, Object... parameters)
+        throws IllegalAccessException, InvocationTargetException {
+      if (this.fastMethod != null) {
+        return invoke(target, parameters);
+      }
+      try {
+        BytecodeGen.setAccessibleIfNonPublic(method);
+        return method.invoke(target, parameters);
+      } catch (InaccessibleObjectException | SecurityException | IllegalAccessException e) {
+        // e.g. locked JPMS module or SecurityManager: fall back cleanly to FastClass generation.
+        return invoke(target, parameters);
+      }
+    }
+
+    @Override
+    void invokeSingleUse(
+        Object target,
+        InternalContext context,
+        SingleParameterInjector<?>[] parameterInjectors,
+        InjectionPoint unusedInjectionPoint)
+        throws InternalProvisionException {
+      if (this.fastMethod != null) {
+        invoke(target, context, parameterInjectors, injectionPoint);
+      } else {
+        super.invokeSingleUse(target, context, parameterInjectors, injectionPoint);
+      }
+    }
+
+    @Override
+    MethodHandle getInjectHandle(LinkageContext linkageContext, MethodHandle[] parameterHandles) {
+      BiFunction<Object, Object[], Object> fn = resolveFastMethod();
+      MethodHandle handle;
+      if (BytecodeGen.isReflectionFallback(fn)) {
+        handle = InternalMethodHandles.invokeHandle(method);
+      } else {
+        handle =
+            BIFUNCTION_APPLY_HANDLE
+                .bindTo(fn)
+                .asType(methodType(Object.class, Object.class, Object[].class));
+      }
+      handle = InternalMethodHandles.dropReturn(handle);
+      handle = InternalMethodHandles.catchErrorInMethodAndRethrowWithSource(handle, injectionPoint);
+      return MethodHandles.filterArguments(
+          handle, 1, InternalMethodHandles.buildObjectArrayFactory(parameterHandles));
     }
   }
 

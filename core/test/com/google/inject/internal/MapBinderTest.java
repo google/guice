@@ -35,6 +35,7 @@ import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import com.google.inject.AbstractModule;
 import com.google.inject.Asserts;
+import com.google.inject.Binder;
 import com.google.inject.Binding;
 import com.google.inject.BindingAnnotation;
 import com.google.inject.ConfigurationException;
@@ -67,6 +68,7 @@ import java.lang.annotation.ElementType;
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
+import java.lang.ref.Reference;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Method;
 import java.lang.reflect.Type;
@@ -79,6 +81,11 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import junit.framework.TestCase;
 
@@ -1371,6 +1378,114 @@ public class MapBinderTest extends TestCase {
     WeakKeySetUtils.assertNotBanned(parentInjector, mapKey);
   }
 
+  public void testMapBinderDoesNotRetainModule() {
+    MapBinderGcFixture fixture = createMapBinderInjector();
+    try {
+      Asserts.awaitClear(fixture.moduleRef);
+    } finally {
+      Reference.reachabilityFence(fixture.injector);
+    }
+  }
+
+  public void testMapBinderDoesNotRetainBinder() {
+    MapBinderGcFixture fixture = createMapBinderInjector();
+    try {
+      Asserts.awaitClear(fixture.binderRef);
+    } finally {
+      Reference.reachabilityFence(fixture.injector);
+    }
+  }
+
+  public void testMapBinderResolvesValueMapAfterBinderRelease() {
+    MapBinderGcFixture fixture = createMapBinderInjector();
+    assertThat(fixture.injector.getInstance(Key.get(new TypeLiteral<Map<String, String>>() {})))
+        .containsExactly("a", "1", "b", "2");
+  }
+
+  public void testMapBinderResolvesProviderMapAfterBinderRelease() {
+    MapBinderGcFixture fixture = createMapBinderInjector();
+    Map<String, Provider<String>> providerMap =
+        fixture.injector.getInstance(Key.get(new TypeLiteral<Map<String, Provider<String>>>() {}));
+    assertThat(providerMap.get("a").get()).isEqualTo("1");
+    assertThat(providerMap.get("b").get()).isEqualTo("2");
+  }
+
+  public void testMapBinderResolvesMultimapAfterBinderRelease() {
+    MapBinderGcFixture fixture = createMapBinderInjector();
+    Map<String, Set<String>> multimap =
+        fixture.injector.getInstance(
+            Key.get(new TypeLiteral<Map<String, Set<String>>>() {}, named("multi")));
+    assertThat(multimap).containsExactly("x", ImmutableSet.of("1", "2"), "y", ImmutableSet.of("3"));
+  }
+
+  public void testMapBinderSpiExposesUnannotatedEntriesAfterBinderRelease() {
+    MapBinderGcFixture fixture = createMapBinderInjector();
+    Collector unannotatedCollector = new Collector();
+    fixture
+        .injector
+        .getBinding(Key.get(new TypeLiteral<Map<String, String>>() {}))
+        .acceptTargetVisitor(unannotatedCollector);
+    assertNotNull(unannotatedCollector.mapbinding);
+    assertThat(unannotatedCollector.mapbinding.getEntries()).hasSize(2);
+  }
+
+  public void testMapBinderSpiExposesAnnotatedMultimapEntriesAfterBinderRelease() {
+    MapBinderGcFixture fixture = createMapBinderInjector();
+    Collector multiCollector = new Collector();
+    fixture
+        .injector
+        .getBinding(Key.get(new TypeLiteral<Map<String, String>>() {}, named("multi")))
+        .acceptTargetVisitor(multiCollector);
+    assertNotNull(multiCollector.mapbinding);
+    assertThat(multiCollector.mapbinding.getEntries()).hasSize(3);
+  }
+
+  private static MapBinderGcFixture createMapBinderInjector() {
+    AtomicReference<WeakReference<Binder>> binderRef = new AtomicReference<>();
+    Module module = new NonLeakingMapBinderModule(binderRef);
+    WeakReference<Module> moduleRef = new WeakReference<>(module);
+    Injector injector = Guice.createInjector(module);
+    assertNotNull(binderRef.get());
+    return new MapBinderGcFixture(injector, moduleRef, binderRef.get());
+  }
+
+  private static final class MapBinderGcFixture {
+    final Injector injector;
+    final WeakReference<Module> moduleRef;
+    final WeakReference<Binder> binderRef;
+
+    MapBinderGcFixture(
+        Injector injector, WeakReference<Module> moduleRef, WeakReference<Binder> binderRef) {
+      this.injector = injector;
+      this.moduleRef = moduleRef;
+      this.binderRef = binderRef;
+    }
+  }
+
+  private static final class NonLeakingMapBinderModule extends AbstractModule {
+    private final AtomicReference<WeakReference<Binder>> binderRef;
+
+    NonLeakingMapBinderModule(AtomicReference<WeakReference<Binder>> binderRef) {
+      this.binderRef = binderRef;
+    }
+
+    @Override
+    protected void configure() {
+      binderRef.set(new WeakReference<>(binder()));
+      MapBinder<String, String> mapBinder =
+          MapBinder.newMapBinder(binder(), String.class, String.class);
+      mapBinder.addBinding("a").toInstance("1");
+      mapBinder.addBinding("b").toInstance("2");
+
+      MapBinder<String, String> multiMapBinder =
+          MapBinder.newMapBinder(binder(), String.class, String.class, named("multi"));
+      multiMapBinder.permitDuplicates();
+      multiMapBinder.addBinding("x").toInstance("1");
+      multiMapBinder.addBinding("x").toInstance("2");
+      multiMapBinder.addBinding("y").toInstance("3");
+    }
+  }
+
   @SuppressWarnings("rawtypes")
   public void testGetEntries() {
     List<com.google.inject.spi.Element> elements =
@@ -1641,6 +1756,189 @@ public class MapBinderTest extends TestCase {
         };
     CreationException e = assertThrows(CreationException.class, () -> Guice.createInjector(module));
     assertThat(e).hasMessageThat().contains("Duplicate key \"1\" found in Map<Integer, String>.");
+  }
+
+  private static Module createLazySpiTestModule() {
+    return new AbstractModule() {
+      @Override
+      protected void configure() {
+        MapBinder<String, String> primary =
+            MapBinder.newMapBinder(binder(), String.class, String.class);
+        primary.permitDuplicates();
+        primary.addBinding("a").toInstance("1");
+        primary.addBinding("a").toInstance("2");
+        primary.addBinding("b").toInstance("3");
+
+        MapBinder<String, String> other =
+            MapBinder.newMapBinder(binder(), String.class, String.class, named("other"));
+        other.addBinding("c").toInstance("4");
+
+        bind(new Key<Map<String, Integer>>() {}).toInstance(ImmutableMap.of("k", 7));
+      }
+    };
+  }
+
+  private static ImmutableSet<Key<?>> lazySpiPrimaryKeys() {
+    return ImmutableSet.of(
+        new Key<Map<String, String>>() {},
+        new Key<Map<String, Provider<String>>>() {},
+        new Key<Map<String, Set<String>>>() {},
+        new Key<Map<String, Set<Provider<String>>>>() {});
+  }
+
+  public void testLazyDependencies_preInitElements_dependOnInjector() {
+    ImmutableSet<Key<?>> primaryKeys = lazySpiPrimaryKeys();
+    Dependency<?> injectorDep = Dependency.get(Key.get(Injector.class));
+    int checkedPreInit = 0;
+
+    for (com.google.inject.spi.Element element : Elements.getElements(createLazySpiTestModule())) {
+      if (element instanceof ProviderInstanceBinding) {
+        ProviderInstanceBinding<?> pib = (ProviderInstanceBinding<?>) element;
+        if (primaryKeys.contains(pib.getKey())) {
+          assertThat(pib.getDependencies()).containsExactly(injectorDep);
+          checkedPreInit++;
+        }
+      }
+    }
+
+    assertEquals(4, checkedPreInit);
+  }
+
+  public void testLazyDependencies_preInitUserSuppliedProviderGet_throwsIllegalState() {
+    ImmutableSet<Key<?>> primaryKeys = lazySpiPrimaryKeys();
+    int checkedPreInit = 0;
+
+    for (com.google.inject.spi.Element element : Elements.getElements(createLazySpiTestModule())) {
+      if (element instanceof ProviderInstanceBinding) {
+        ProviderInstanceBinding<?> pib = (ProviderInstanceBinding<?>) element;
+        if (primaryKeys.contains(pib.getKey())) {
+          var userProvider = pib.getUserSuppliedProvider();
+          IllegalStateException err = assertThrows(IllegalStateException.class, userProvider::get);
+          assertThat(err).hasMessageThat().contains("until the Injector has been created");
+          checkedPreInit++;
+        }
+      }
+    }
+
+    assertEquals(4, checkedPreInit);
+  }
+
+  public void testLazyDependencies_postInitProduction_returnsExpectedDependencies() {
+    Injector injector = Guice.createInjector(Stage.PRODUCTION, createLazySpiTestModule());
+    ProviderInstanceBinding<?> mapBinding =
+        (ProviderInstanceBinding<?>) injector.getBinding(new Key<Map<String, String>>() {});
+    ProviderInstanceBinding<?> providerMapBinding =
+        (ProviderInstanceBinding<?>)
+            injector.getBinding(new Key<Map<String, Provider<String>>>() {});
+    ProviderInstanceBinding<?> multimapBinding =
+        (ProviderInstanceBinding<?>) injector.getBinding(new Key<Map<String, Set<String>>>() {});
+    ProviderInstanceBinding<?> providerMultimapBinding =
+        (ProviderInstanceBinding<?>)
+            injector.getBinding(new Key<Map<String, Set<Provider<String>>>>() {});
+    Collector collector = new Collector();
+    mapBinding.acceptTargetVisitor(collector);
+    MapBinderBinding<?> spi = collector.mapbinding;
+    assertNotNull(spi);
+
+    Map<Object, Key<?>> lastKeyByMapKey = new HashMap<>();
+    ImmutableSet.Builder<Dependency<?>> allValueDeps = ImmutableSet.builder();
+    ImmutableSet.Builder<Dependency<?>> allProviderDeps = ImmutableSet.builder();
+    for (Map.Entry<?, Binding<?>> entry : spi.getEntries()) {
+      Key<?> valueKey = entry.getValue().getKey();
+      lastKeyByMapKey.put(entry.getKey(), valueKey);
+      allValueDeps.add(Dependency.get(valueKey));
+      allProviderDeps.add(Dependency.get(valueKey.ofType(Types.providerOf(String.class))));
+    }
+    ImmutableSet.Builder<Dependency<?>> distinctValueDeps = ImmutableSet.builder();
+    ImmutableSet.Builder<Dependency<?>> distinctProviderDeps = ImmutableSet.builder();
+    for (Key<?> valueKey : lastKeyByMapKey.values()) {
+      distinctValueDeps.add(Dependency.get(valueKey));
+      distinctProviderDeps.add(Dependency.get(valueKey.ofType(Types.providerOf(String.class))));
+    }
+
+    assertThat(mapBinding.getDependencies()).containsExactlyElementsIn(distinctValueDeps.build());
+    assertThat(providerMapBinding.getDependencies())
+        .containsExactlyElementsIn(distinctProviderDeps.build());
+    assertThat(multimapBinding.getDependencies()).containsExactlyElementsIn(allValueDeps.build());
+    assertThat(providerMultimapBinding.getDependencies())
+        .containsExactlyElementsIn(allProviderDeps.build());
+  }
+
+  public void testContainsElement_matchesOwnedBindingsAndAlternateKeys() {
+    Injector injector = Guice.createInjector(Stage.PRODUCTION, createLazySpiTestModule());
+    ProviderInstanceBinding<?> mapBinding =
+        (ProviderInstanceBinding<?>) injector.getBinding(new Key<Map<String, String>>() {});
+    ProviderInstanceBinding<?> providerMapBinding =
+        (ProviderInstanceBinding<?>)
+            injector.getBinding(new Key<Map<String, Provider<String>>>() {});
+    ProviderInstanceBinding<?> multimapBinding =
+        (ProviderInstanceBinding<?>) injector.getBinding(new Key<Map<String, Set<String>>>() {});
+    ProviderInstanceBinding<?> providerMultimapBinding =
+        (ProviderInstanceBinding<?>)
+            injector.getBinding(new Key<Map<String, Set<Provider<String>>>>() {});
+    Collector collector = new Collector();
+    mapBinding.acceptTargetVisitor(collector);
+    MapBinderBinding<?> spi = collector.mapbinding;
+    assertNotNull(spi);
+
+    assertTrue(spi.containsElement(mapBinding));
+    assertTrue(spi.containsElement(providerMapBinding));
+    assertTrue(spi.containsElement(multimapBinding));
+    assertTrue(spi.containsElement(providerMultimapBinding));
+    for (Key<?> altKey : spi.getAlternateMapKeys()) {
+      assertTrue(
+          "Expected containsElement for " + altKey,
+          spi.containsElement(injector.getBinding(altKey)));
+    }
+    assertTrue(
+        spi.containsElement(
+            injector.getBinding(
+                new Key<Set<Map.Entry<String, jakarta.inject.Provider<String>>>>() {})));
+  }
+
+  public void testContainsElement_rejectsOtherAnnotatedAndUnrelatedMaps() {
+    Injector injector = Guice.createInjector(Stage.PRODUCTION, createLazySpiTestModule());
+    ProviderInstanceBinding<?> mapBinding =
+        (ProviderInstanceBinding<?>) injector.getBinding(new Key<Map<String, String>>() {});
+    Collector collector = new Collector();
+    mapBinding.acceptTargetVisitor(collector);
+    MapBinderBinding<?> spi = collector.mapbinding;
+    assertNotNull(spi);
+
+    assertFalse(
+        spi.containsElement(injector.getBinding(new Key<Map<String, String>>(named("other")) {})));
+    assertFalse(spi.containsElement(injector.getBinding(new Key<Map<String, Integer>>() {})));
+  }
+
+  public void testLazyFactoryGet_concurrentCalls_promoteSafely() throws Exception {
+    Injector injector = Guice.createInjector(Stage.PRODUCTION, createLazySpiTestModule());
+    ProviderInstanceBinding<?> multimapBinding =
+        (ProviderInstanceBinding<?>) injector.getBinding(new Key<Map<String, Set<String>>>() {});
+
+    int threads = 8;
+    ExecutorService pool = Executors.newFixedThreadPool(threads);
+    CountDownLatch ready = new CountDownLatch(threads);
+    CountDownLatch start = new CountDownLatch(1);
+    List<Future<Object>> futures = Lists.newArrayList();
+    try {
+      for (int i = 0; i < threads; i++) {
+        futures.add(
+            pool.submit(() -> {
+              ready.countDown();
+              assertTrue(start.await(10, TimeUnit.SECONDS));
+              return multimapBinding.getUserSuppliedProvider().get();
+            }));
+      }
+      assertTrue(ready.await(10, TimeUnit.SECONDS));
+      start.countDown();
+      ImmutableMap<String, ImmutableSet<String>> expectedMultimap =
+          ImmutableMap.of("a", ImmutableSet.of("1", "2"), "b", ImmutableSet.of("3"));
+      for (Future<Object> future : futures) {
+        assertEquals(expectedMultimap, future.get(10, TimeUnit.SECONDS));
+      }
+    } finally {
+      pool.shutdownNow();
+    }
   }
 
   // Test a large map to ensure we don't create bad methodhandles that are too big or have too many

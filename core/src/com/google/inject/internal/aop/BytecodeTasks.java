@@ -88,6 +88,22 @@ final class BytecodeTasks {
     }
   }
 
+  /**
+   * Loads direct {@link FastInvoker} {@code invoke0..invoke6} arguments (starting at local slot 2)
+   * onto the Java stack, unboxing or casting each argument as required.
+   */
+  public static void unpackDirectArguments(MethodVisitor mv, Class<?>[] parameterTypes) {
+    int slot = 2;
+    for (Class<?> parameterType : parameterTypes) {
+      mv.visitVarInsn(ALOAD, slot++);
+      if (parameterType.isPrimitive()) {
+        unbox(mv, Type.getType(parameterType));
+      } else if (parameterType != Object.class) {
+        mv.visitTypeInsn(CHECKCAST, Type.getInternalName(parameterType));
+      }
+    }
+  }
+
   /** Loads a local argument onto the Java stack and returns the size of the argument. */
   public static int loadArgument(MethodVisitor mv, Class<?> parameterType, int slot) {
     if (!parameterType.isPrimitive()) {

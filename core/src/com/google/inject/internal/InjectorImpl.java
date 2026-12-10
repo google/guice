@@ -55,6 +55,7 @@ import java.lang.annotation.Annotation;
 import java.lang.reflect.GenericArrayType;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -400,6 +401,16 @@ final class InjectorImpl implements Injector, Lookups {
         @Override
         public Provider<Provider<T>> makeProvider(InjectorImpl injector, Dependency<?> dependency) {
           return InternalFactory.makeProviderFor(providedBinding.getProvider(), this);
+        }
+
+        @Override
+        Provider<Provider<T>> makeProviderForKey(InjectorImpl injector, Key<?> key) {
+          return InternalFactory.makeProviderFor(providedBinding.getProvider(), this);
+        }
+
+        @Override
+        Object getConstantValueIfAvailable(int remainingHops) {
+          return providedBinding.getProvider();
         }
 
         @Override
@@ -1081,8 +1092,8 @@ final class InjectorImpl implements Injector, Lookups {
   }
 
   /** Returns parameter injectors, or {@code null} if there are no parameters. */
-  SingleParameterInjector<?>[] getParametersInjectors(List<Dependency<?>> parameters, Errors errors)
-      throws ErrorsException {
+  SingleParameterInjector<?>[] getParametersInjectors(
+      Collection<Dependency<?>> parameters, Errors errors) throws ErrorsException {
     if (parameters.isEmpty()) {
       return null;
     }
@@ -1174,12 +1185,23 @@ final class InjectorImpl implements Injector, Lookups {
   <T> Provider<T> getProviderForBindingImpl(Key<T> key) {
     Errors errors = new Errors(key);
     try {
-      return getProviderOrThrow(Dependency.get(key), errors);
+      return getProviderForKeyOrThrow(key, errors);
     } catch (ErrorsException e) {
       ConfigurationException exception =
           new ConfigurationException(errors.merge(e.getErrors()).getMessages());
       throw exception;
     }
+  }
+
+  /**
+   * Resolves a provider for a freestanding nullable {@link Key} lookup without allocating a {@link
+   * Dependency} wrapper unless needed on a slow path.
+   */
+  <T> Provider<T> getProviderForKeyOrThrow(Key<T> key, Errors errors) throws ErrorsException {
+    BindingImpl<T> binding = getBindingOrThrow(key, errors, JitLimitation.NO_JIT);
+    @SuppressWarnings("unchecked") // safe because Providers are covariant.
+    Provider<T> provider = (Provider<T>) binding.getInternalFactory().makeProviderForKey(this, key);
+    return provider;
   }
 
   // Used by LookupProcessor to satisfy delegates.
@@ -1219,7 +1241,8 @@ final class InjectorImpl implements Injector, Lookups {
   /** Only to be called by the {@link SingletonScope} provider. */
   @Nullable
   InternalContext getLocalContext() {
-    return (InternalContext) localContext.get()[0];
+    Object[] reference = localContext.get();
+    return reference == null ? null : (InternalContext) reference[0];
   }
 
   /**

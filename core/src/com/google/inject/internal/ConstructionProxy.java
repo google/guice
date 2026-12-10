@@ -28,12 +28,58 @@ import org.aopalliance.intercept.MethodInterceptor;
 /**
  * Proxies calls to a {@link java.lang.reflect.Constructor} for a class {@code T}.
  *
+ * <p>Modeled as an abstract class rather than an interface so hot {@link #construct} calls use
+ * {@code invokevirtual} instead of megamorphic {@code invokeinterface} dispatch.
+ *
  * @author crazybob@google.com (Bob Lee)
  */
-interface ConstructionProxy<T> {
+abstract class ConstructionProxy<T> {
 
   /** Constructs an instance of {@code T} for the given arguments. */
-  T newInstance(Object... arguments) throws InvocationTargetException;
+  abstract T newInstance(Object... arguments) throws InvocationTargetException;
+
+  /**
+   * Constructs a one-shot instance of {@code T} (e.g. for a {@code @Singleton} binding), avoiding
+   * lazy FastClass bytecode generation when the FastClass has not already been generated.
+   */
+  T newInstanceSingleUse(Object... arguments) throws InvocationTargetException {
+    return newInstance(arguments);
+  }
+
+  /**
+   * Resolves {@code parameterInjectors} and constructs an instance of {@code T}.
+   *
+   * <p>Subclasses backed by {@link com.google.inject.internal.aop.FastInvoker} override this to
+   * avoid allocating an intermediate {@code Object[]} argument array for 0..6 parameter
+   * constructors.
+   */
+  T construct(InternalContext context, SingleParameterInjector<?>[] parameterInjectors)
+      throws InternalProvisionException {
+    Object[] parameters = SingleParameterInjector.getAll(context, parameterInjectors);
+    try {
+      return newInstance(parameters);
+    } catch (InvocationTargetException userException) {
+      Throwable cause = userException.getCause() != null ? userException.getCause() : userException;
+      throw InternalProvisionException.errorInjectingConstructor(cause)
+          .addSource(getInjectionPoint());
+    }
+  }
+
+  /**
+   * One-shot variant of {@link #construct} for single-use paths such as {@link SingletonScope}
+   * initialization, avoiding FastClass generation when not already generated.
+   */
+  T constructSingleUse(InternalContext context, SingleParameterInjector<?>[] parameterInjectors)
+      throws InternalProvisionException {
+    Object[] parameters = SingleParameterInjector.getAll(context, parameterInjectors);
+    try {
+      return newInstanceSingleUse(parameters);
+    } catch (InvocationTargetException userException) {
+      Throwable cause = userException.getCause() != null ? userException.getCause() : userException;
+      throw InternalProvisionException.errorInjectingConstructor(cause)
+          .addSource(getInjectionPoint());
+    }
+  }
 
   /**
    * Returns the method handle for the constructor, using the supplied handles to provide
@@ -41,17 +87,17 @@ interface ConstructionProxy<T> {
    *
    * <p>The returned handle has {@link InternalMethodHandles#ELEMENT_FACTORY_TYPE} as its signature.
    */
-  MethodHandle getConstructHandle(MethodHandle[] parameterHandles);
+  abstract MethodHandle getConstructHandle(MethodHandle[] parameterHandles);
 
   /** Returns the injection point for this constructor. */
-  InjectionPoint getInjectionPoint();
+  abstract InjectionPoint getInjectionPoint();
 
   /**
    * Returns the injected constructor. If the injected constructor is synthetic (such as generated
    * code for method interception), the natural constructor is returned.
    */
-  Constructor<T> getConstructor();
+  abstract Constructor<T> getConstructor();
 
   /** Returns the interceptors applied to each method, in order of invocation. */
-  ImmutableMap<Method, List<MethodInterceptor>> getMethodInterceptors();
+  abstract ImmutableMap<Method, List<MethodInterceptor>> getMethodInterceptors();
 }

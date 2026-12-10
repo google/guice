@@ -3,6 +3,7 @@ package com.google.inject.internal;
 import static com.google.common.base.Preconditions.checkState;
 
 import com.google.common.collect.ImmutableSet;
+import com.google.errorprone.annotations.concurrent.LazyInit;
 import com.google.inject.Key;
 import com.google.inject.Provider;
 import com.google.inject.spi.Dependency;
@@ -68,7 +69,7 @@ final class InternalProviderInstanceBindingImpl<T> extends ProviderInstanceBindi
     checkState(
         injector == this.getInjector(),
         "Binding should be initialized on the same injector that created it.");
-    originalFactory.dependency = Dependency.get(getKey());
+    originalFactory.keyOrDependency = getKey();
   }
 
   /** A base factory implementation. */
@@ -77,7 +78,16 @@ final class InternalProviderInstanceBindingImpl<T> extends ProviderInstanceBindi
     private final InitializationTiming initializationTiming;
     private Object source;
     private InjectorImpl injector;
-    private Dependency<?> dependency;
+
+    /**
+     * Holds the binding's {@link Key} after {@link #initialize}, and is lazily promoted to {@link
+     * Dependency#get(Key)} on the first direct {@link #get()} call so bindings that are never
+     * invoked directly via {@link Provider#get()} avoid allocating a freestanding {@link
+     * Dependency}. Safe under a benign data race because both {@link Key} and {@link Dependency}
+     * are immutable with final fields.
+     */
+    @LazyInit private Object keyOrDependency;
+
     ProvisionListenerStackCallback<T> provisionCallback;
 
     Factory(InitializationTiming initializationTiming) {
@@ -128,13 +138,20 @@ final class InternalProviderInstanceBindingImpl<T> extends ProviderInstanceBindi
     @Override
     public final T get() {
       var localInjector = injector;
-      var localDependency = dependency;
-      // Check both of these to ensure that we have been 'bound' via `bindToinjector` and
+      var localKeyOrDep = keyOrDependency;
+      // Check both of these to ensure that we have been 'bound' via `bindToInjector` and
       // `initialize` has been called on our Binding.
-      if (localInjector == null || localDependency == null) {
+      if (localInjector == null || localKeyOrDep == null) {
         throw new IllegalStateException(
             "This Provider cannot be used until the Injector has been created and this binding has"
                 + " been initialized.");
+      }
+      Dependency<?> localDependency;
+      if (localKeyOrDep instanceof Dependency) {
+        localDependency = (Dependency<?>) localKeyOrDep;
+      } else {
+        localDependency = Dependency.get((Key<?>) localKeyOrDep);
+        keyOrDependency = localDependency;
       }
       // This is an inlined version of InternalFactory.makeDefaultProvider
       try (InternalContext context = localInjector.enterContext()) {

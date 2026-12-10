@@ -25,7 +25,6 @@ import com.google.inject.spi.Dependency;
 import com.google.inject.spi.InjectionPoint;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
-import java.lang.reflect.InvocationTargetException;
 import java.util.Set;
 import javax.annotation.Nullable;
 
@@ -74,6 +73,19 @@ final class ConstructorInjector<T> implements ProvisionCallback<T> {
       Dependency<?> dependency,
       @Nullable ProvisionListenerStackCallback<T> provisionCallback)
       throws InternalProvisionException {
+    return construct(context, dependency, provisionCallback, /* singleUse= */ false);
+  }
+
+  /**
+   * Constructs an instance, using single-use constructor and member injection paths when {@code
+   * singleUse} is true to avoid generating lazy FastClasses for one-shot bindings.
+   */
+  Object construct(
+      final InternalContext context,
+      Dependency<?> dependency,
+      @Nullable ProvisionListenerStackCallback<T> provisionCallback,
+      boolean singleUse)
+      throws InternalProvisionException {
     @SuppressWarnings("unchecked")
     T result = (T) context.tryStartConstruction(circularFactoryId, dependency);
     if (result != null) {
@@ -83,7 +95,12 @@ final class ConstructorInjector<T> implements ProvisionCallback<T> {
 
     // Optimization: Don't go through the callback stack if we have no listeners.
     if (provisionCallback == null) {
-      return provision(context);
+      return provision(context, singleUse);
+    } else if (singleUse) {
+      // NOTE: `provision` always calls the callback, even if provision listeners
+      // throw exceptions.
+      return provisionCallback.provision(
+          context, dependency, (ctx, dep) -> provision(ctx, /* singleUse= */ true));
     } else {
       // NOTE: `provision` always calls the callback, even if provision listeners
       // throw exceptions.
@@ -147,17 +164,20 @@ final class ConstructorInjector<T> implements ProvisionCallback<T> {
   @Override
   public final T call(InternalContext context, Dependency<?> dependency)
       throws InternalProvisionException {
-    return provision(context);
+    return provision(context, /* singleUse= */ false);
   }
 
   /** Provisions a new T. */
-  private T provision(InternalContext context) throws InternalProvisionException {
+  private T provision(InternalContext context, boolean singleUse)
+      throws InternalProvisionException {
     MembersInjectorImpl<T> localMembersInjector = membersInjector;
     try {
       T t = null;
       try {
-        Object[] parameters = SingleParameterInjector.getAll(context, parameterInjectors);
-        t = constructionProxy.newInstance(parameters);
+        t =
+            singleUse
+                ? constructionProxy.constructSingleUse(context, parameterInjectors)
+                : constructionProxy.construct(context, parameterInjectors);
       } finally {
         if (localMembersInjector == null) {
           context.finishConstruction(circularFactoryId, t);
@@ -167,14 +187,10 @@ final class ConstructorInjector<T> implements ProvisionCallback<T> {
       }
 
       if (localMembersInjector != null) {
-        localMembersInjector.injectMembers(t, context);
+        localMembersInjector.injectMembers(t, context, singleUse);
       }
 
       return t;
-    } catch (InvocationTargetException userException) {
-      Throwable cause = userException.getCause() != null ? userException.getCause() : userException;
-      throw InternalProvisionException.errorInjectingConstructor(cause)
-          .addSource(constructionProxy.getInjectionPoint());
     } finally {
       if (localMembersInjector != null) {
         context.clearCurrentReference(circularFactoryId);

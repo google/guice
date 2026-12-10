@@ -17,6 +17,7 @@
 package com.google.inject.internal;
 
 import com.google.common.base.MoreObjects;
+import com.google.inject.Key;
 import com.google.inject.Provider;
 import com.google.inject.spi.Dependency;
 
@@ -42,6 +43,11 @@ final class ConstantFactory<T> extends InternalFactory<T> {
       }
 
       @Override
+      Provider<T> makeProviderForKey(InjectorImpl injector, Key<?> key) {
+        return new InstanceProvider<>(null, this);
+      }
+
+      @Override
       MethodHandleResult makeHandle(LinkageContext context, boolean linked) {
         var returnNull = InternalMethodHandles.constantFactoryGetHandle(null);
         return makeCachable(InternalMethodHandles.nullCheckResult(returnNull, source));
@@ -62,6 +68,21 @@ final class ConstantFactory<T> extends InternalFactory<T> {
     this.instance = instance;
   }
 
+  /** Returns the non-null constant instance held by this factory. */
+  T getInstance() {
+    return instance;
+  }
+
+  @Override
+  boolean isInvariant(int remainingHops) {
+    return true;
+  }
+
+  @Override
+  T peekCachedInvariantValue() {
+    return instance;
+  }
+
   @Override
   public T get(InternalContext context, Dependency<?> dependency, boolean linked) {
     return instance;
@@ -70,6 +91,16 @@ final class ConstantFactory<T> extends InternalFactory<T> {
   @Override
   public Provider<T> makeProvider(InjectorImpl injector, Dependency<?> dependency) {
     return InternalFactory.makeProviderFor(instance, this);
+  }
+
+  @Override
+  Provider<T> makeProviderForKey(InjectorImpl injector, Key<?> key) {
+    return InternalFactory.makeProviderFor(instance, this);
+  }
+
+  @Override
+  Object getConstantValueIfAvailable(int remainingHops) {
+    return instance;
   }
 
   @Override

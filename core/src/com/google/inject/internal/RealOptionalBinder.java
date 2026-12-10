@@ -25,7 +25,7 @@ import static java.lang.invoke.MethodType.methodType;
 
 import com.google.common.base.Optional;
 import com.google.common.collect.ImmutableSet;
-import com.google.common.collect.Iterables;
+import com.google.errorprone.annotations.concurrent.LazyInit;
 import com.google.inject.Binder;
 import com.google.inject.Binding;
 import com.google.inject.Injector;
@@ -49,6 +49,7 @@ import java.lang.annotation.Retention;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.reflect.Type;
+import java.util.NoSuchElementException;
 import java.util.Set;
 import javax.annotation.Nullable;
 import jakarta.inject.Qualifier;
@@ -232,21 +233,86 @@ public final class RealOptionalBinder<T> implements Module {
     binder.bind(javaOptKey).toProvider(new JavaOptionalProvider<>(bindingSelection, javaOptKey));
   }
 
-  /** Provides the binding for {@code java.util.Optional<T>}. */
-  private static final class JavaOptionalProvider<T>
-      extends RealOptionalBinderProviderWithDependencies<T, java.util.Optional<T>>
-      implements ProviderWithExtensionVisitor<java.util.Optional<T>>,
-          OptionalBinderBinding<java.util.Optional<T>> {
+  /**
+   * Shared base for {@link JavaOptionalProvider} and {@link RealOptionalKeyProvider}, providing
+   * lazy invariant caching when the target factory is invariant (constant, {@code @Singleton}, or
+   * invariant collection) and provisions cleanly without circular proxies.
+   */
+  private abstract static class CachingOptionalProvider<T, O>
+      extends RealOptionalBinderProviderWithDependencies<T, O>
+      implements ProviderWithExtensionVisitor<O>, OptionalBinderBinding<O> {
+    private final Key<O> optionalKey;
 
-    private final Key<java.util.Optional<T>> optionalKey;
-
+    // Assigned to non-null values during initialization iff a target binding exists.
     private Dependency<?> targetDependency;
     private InternalFactory<? extends T> target;
 
-    JavaOptionalProvider(
-        BindingSelection<T> bindingSelection, Key<java.util.Optional<T>> optionalKey) {
+    /**
+     * Lazily cached {@code Optional} wrapper when {@link #target} is invariant and provisions
+     * cleanly without circular proxies, or {@link InternalFactory#NOT_CACHEABLE} when
+     * non-invariant.
+     */
+    @LazyInit private volatile Object cachedOptional;
+
+    CachingOptionalProvider(BindingSelection<T> bindingSelection, Key<O> optionalKey) {
       super(bindingSelection);
       this.optionalKey = optionalKey;
+    }
+
+    abstract O emptyOptional();
+
+    abstract O ofNullable(@Nullable T value);
+
+    abstract MethodHandle ofNullableHandle();
+
+    abstract boolean isJavaOptional();
+
+    @SuppressWarnings("ReferenceEquality") // Sentinel identity check against NOT_CACHEABLE.
+    private boolean isCacheable(int remainingHops) {
+      if (!isInitialized()) {
+        return false;
+      }
+      InternalFactory<? extends T> local = target;
+      if (local == null) {
+        return true;
+      }
+      Object cached = cachedOptional;
+      if (cached == InternalFactory.NOT_CACHEABLE) {
+        return false;
+      } else if (cached != null) {
+        return true;
+      } else if (remainingHops <= 0) {
+        return false;
+      } else if (InternalFactory.isInvariantFactory(local, remainingHops - 1)) {
+        return true;
+      } else {
+        if (remainingHops == InternalFactory.MAX_INVARIANT_DEPTH) {
+          cachedOptional = InternalFactory.NOT_CACHEABLE;
+        }
+        return false;
+      }
+    }
+
+    @Override
+    boolean isInvariant(int remainingHops) {
+      return provisionCallback == null && isCacheable(remainingHops);
+    }
+
+    @Nullable
+    @Override
+    @SuppressWarnings({
+      "ReferenceEquality", // Sentinel identity check against NOT_CACHEABLE.
+      "unchecked", // Non-sentinel cachedOptional always holds an Optional of type O.
+    })
+    O peekCachedInvariantValue() {
+      if (!isInitialized() || provisionCallback != null) {
+        return null;
+      } else if (target == null) {
+        return emptyOptional();
+      } else {
+        Object cached = cachedOptional;
+        return (cached != null && cached != InternalFactory.NOT_CACHEABLE) ? (O) cached : null;
+      }
     }
 
     @Override
@@ -258,39 +324,55 @@ public final class RealOptionalBinder<T> implements Module {
     }
 
     @Override
-    protected java.util.Optional<T> doProvision(
-        InternalContext context, Dependency<?> currentDependency)
+    @SuppressWarnings("ReferenceEquality") // Sentinel identity check against NOT_CACHEABLE.
+    protected O doProvision(InternalContext context, Dependency<?> currentDependency)
         throws InternalProvisionException {
       InternalFactory<? extends T> local = target;
       if (local == null) {
-        return java.util.Optional.empty();
+        return emptyOptional();
       }
+      Object cached = cachedOptional;
+      if (cached != null && cached != InternalFactory.NOT_CACHEABLE) {
+        @SuppressWarnings("unchecked") // Non-sentinel cachedOptional always holds type O.
+        O cachedResult = (O) cached;
+        return cachedResult;
+      }
+      boolean canCache = cached == null && isCacheable(InternalFactory.MAX_INVARIANT_DEPTH);
       Dependency<?> localDependency = targetDependency;
       T result;
-
       try {
-        // See comments in RealOptionalKeyProvider, about how localDependency may be more specific
-        // than what we actually need.
+        // currentDependency is Optional<? super T>, so we really just need to set the target
+        // dependency to ? super T, but we are currently setting it to T. We could hypothetically
+        // make it easier for our delegate to generate proxies by modifying the dependency, but that
+        // would also require us to rewrite the key on each call. So for now we don't do it.
         result = local.get(context, localDependency, false);
       } catch (InternalProvisionException ipe) {
         throw ipe.addSource(localDependency);
       }
-      return java.util.Optional.ofNullable(result);
+      O wrapped = ofNullable(result);
+      if (canCache && InternalFactory.isPublishedInvariantValue(local, result)) {
+        // Safe publication: Optional is immutable and published via volatile write.
+        cachedOptional = wrapped;
+      }
+      return wrapped;
     }
 
     @Override
-    protected Provider<java.util.Optional<T>> doMakeProvider(
-        InjectorImpl injector, Dependency<?> dependency) {
+    protected Provider<O> doMakeProvider(InjectorImpl injector, Object keyOrDependency) {
       if (target == null) {
-        return InternalFactory.makeProviderFor(java.util.Optional.empty(), this);
+        return InternalFactory.makeProviderFor(emptyOptional(), this);
+      } else if (provisionCallback != null) {
+        return InternalFactory.makeDefaultProvider(this, injector, keyOrDependency);
+      } else {
+        return InternalFactory.makeDelegatingOptionalProvider(
+            this, target, injector, keyOrDependency, targetDependency, isJavaOptional());
       }
-      return InternalFactory.makeDefaultProvider(this, injector, dependency);
     }
 
     @Override
     protected MethodHandle doGetHandle(LinkageContext context) {
       if (target == null) {
-        return InternalMethodHandles.constantFactoryGetHandle(java.util.Optional.empty());
+        return InternalMethodHandles.constantFactoryGetHandle(emptyOptional());
       }
       var handle =
           MethodHandles.insertArguments(
@@ -299,28 +381,22 @@ public final class RealOptionalBinder<T> implements Module {
           InternalMethodHandles.catchInternalProvisionExceptionAndRethrowWithSource(
               handle, targetDependency);
       return MethodHandles.dropArguments(
-          castReturnToObject(MethodHandles.filterReturnValue(handle, OPTIONAL_OF_NULLABLE_MH)),
+          castReturnToObject(MethodHandles.filterReturnValue(handle, ofNullableHandle())),
           1,
           Dependency.class);
     }
 
-    private static final MethodHandle OPTIONAL_OF_NULLABLE_MH =
-        InternalMethodHandles.findStaticOrDie(
-            java.util.Optional.class,
-            "ofNullable",
-            methodType(java.util.Optional.class, Object.class));
-
     @Override
-    public Set<Dependency<?>> getDependencies() {
-      return bindingSelection.dependencies;
+    public ImmutableSet<Dependency<?>> getDependencies() {
+      return bindingSelection.dependencies();
     }
 
-    @SuppressWarnings("unchecked")
+    @SuppressWarnings("unchecked") // MultibindingsTargetVisitor accepts this extension provider.
     @Override
     public <B, R> R acceptExtensionVisitor(
         BindingTargetVisitor<B, R> visitor, ProviderInstanceBinding<? extends B> binding) {
       if (visitor instanceof MultibindingsTargetVisitor) {
-        return ((MultibindingsTargetVisitor<java.util.Optional<T>, R>) visitor).visit(this);
+        return ((MultibindingsTargetVisitor<O, R>) visitor).visit(this);
       } else {
         return visitor.visit(binding);
       }
@@ -342,9 +418,45 @@ public final class RealOptionalBinder<T> implements Module {
     }
 
     @Override
-    public Key<java.util.Optional<T>> getKey() {
+    public Key<O> getKey() {
       return optionalKey;
     }
+  }
+
+  /** Provides the binding for {@code java.util.Optional<T>}. */
+  private static final class JavaOptionalProvider<T>
+      extends CachingOptionalProvider<T, java.util.Optional<T>> {
+
+    JavaOptionalProvider(
+        BindingSelection<T> bindingSelection, Key<java.util.Optional<T>> optionalKey) {
+      super(bindingSelection, optionalKey);
+    }
+
+    @Override
+    java.util.Optional<T> emptyOptional() {
+      return java.util.Optional.empty();
+    }
+
+    @Override
+    java.util.Optional<T> ofNullable(@Nullable T value) {
+      return java.util.Optional.ofNullable(value);
+    }
+
+    @Override
+    MethodHandle ofNullableHandle() {
+      return OPTIONAL_OF_NULLABLE_MH;
+    }
+
+    @Override
+    boolean isJavaOptional() {
+      return true;
+    }
+
+    private static final MethodHandle OPTIONAL_OF_NULLABLE_MH =
+        InternalMethodHandles.findStaticOrDie(
+            java.util.Optional.class,
+            "ofNullable",
+            methodType(java.util.Optional.class, Object.class));
 
     @Override
     public Set<Key<?>> getAlternateKeys() {
@@ -381,9 +493,31 @@ public final class RealOptionalBinder<T> implements Module {
     }
 
     @Override
+    boolean isInvariant(int remainingHops) {
+      return provisionCallback == null && value != null;
+    }
+
+    @Nullable
+    @Override
+    @SuppressWarnings("NullableOptional") // null signals uncached; empty Optional is a valid cache.
+    java.util.Optional<Provider<T>> peekCachedInvariantValue() {
+      return provisionCallback == null ? value : null;
+    }
+
+    @Override
     protected Provider<java.util.Optional<Provider<T>>> doMakeProvider(
-        InjectorImpl injector, Dependency<?> dependency) {
+        InjectorImpl injector, Object keyOrDependency) {
       return InternalFactory.makeProviderFor(value, this);
+    }
+
+    @Override
+    @Nullable
+    Object getConstantValueIfAvailable(int remainingHops) {
+      if (provisionCallback != null) {
+        return NOT_CONSTANT;
+      } else {
+        return value;
+      }
     }
 
     @Override
@@ -427,9 +561,38 @@ public final class RealOptionalBinder<T> implements Module {
       }
     }
 
+    @Nullable
     @Override
-    protected Provider<T> doMakeProvider(InjectorImpl injector, Dependency<?> dependency) {
-      return InternalFactory.makeDefaultProvider(this, injector, dependency);
+    InternalFactory<? extends T> getDelegatedTarget() {
+      return provisionCallback == null ? targetFactory : null;
+    }
+
+    @Override
+    Object getDelegatedHopSource() {
+      return targetKey;
+    }
+
+    @Override
+    protected Provider<T> doMakeProvider(InjectorImpl injector, Object keyOrDependency) {
+      if (provisionCallback != null) {
+        return InternalFactory.makeDefaultProvider(this, injector, keyOrDependency);
+      } else {
+        return InternalFactory.makeDelegatingProvider(this, injector, keyOrDependency);
+      }
+    }
+
+    @Override
+    @Nullable
+    Object getConstantValueIfAvailable(int remainingHops) {
+      if (provisionCallback != null || remainingHops <= 0) {
+        return NOT_CONSTANT;
+      }
+      InternalFactory<? extends T> target = targetFactory;
+      if (target == null) {
+        return null;
+      } else {
+        return target.getConstantValueIfAvailable(remainingHops - 1);
+      }
     }
 
     @Override
@@ -439,8 +602,8 @@ public final class RealOptionalBinder<T> implements Module {
     }
 
     @Override
-    public Set<Dependency<?>> getDependencies() {
-      return bindingSelection.dependencies;
+    public ImmutableSet<Dependency<?>> getDependencies() {
+      return bindingSelection.dependencies();
     }
   }
 
@@ -468,9 +631,32 @@ public final class RealOptionalBinder<T> implements Module {
     }
 
     @Override
+    boolean isInvariant(int remainingHops) {
+      return provisionCallback == null && value != null;
+    }
+
+    @Nullable
+    @Override
+    @SuppressWarnings(
+        "NullableOptional") // null signals uncached; absent Optional is a valid cache.
+    Optional<Provider<T>> peekCachedInvariantValue() {
+      return provisionCallback == null ? value : null;
+    }
+
+    @Override
     protected Provider<Optional<Provider<T>>> doMakeProvider(
-        InjectorImpl injector, Dependency<?> dependency) {
+        InjectorImpl injector, Object keyOrDependency) {
       return InternalFactory.makeProviderFor(value, this);
+    }
+
+    @Override
+    @Nullable
+    Object getConstantValueIfAvailable(int remainingHops) {
+      if (provisionCallback != null) {
+        return NOT_CONSTANT;
+      } else {
+        return value;
+      }
     }
 
     @Override
@@ -486,100 +672,35 @@ public final class RealOptionalBinder<T> implements Module {
 
   /** Provides the binding for {@code Optional<T>}. */
   private static final class RealOptionalKeyProvider<T>
-      extends RealOptionalBinderProviderWithDependencies<T, Optional<T>>
-      implements ProviderWithExtensionVisitor<Optional<T>>, OptionalBinderBinding<Optional<T>> {
-
-    private final Key<Optional<T>> optionalKey;
-
-    // These are assigned to non-null values during initialization if and only if we have a binding
-    // to delegate to.
-    private Dependency<?> targetDependency;
-    private InternalFactory<? extends T> delegate;
+      extends CachingOptionalProvider<T, Optional<T>> {
 
     RealOptionalKeyProvider(BindingSelection<T> bindingSelection, Key<Optional<T>> optionalKey) {
-      super(bindingSelection);
-      this.optionalKey = optionalKey;
+      super(bindingSelection, optionalKey);
     }
 
     @Override
-    void doInitialize() {
-      if (bindingSelection.getBinding() != null) {
-        delegate = bindingSelection.getBinding().getInternalFactory();
-        targetDependency = bindingSelection.getDependency();
-      }
+    Optional<T> emptyOptional() {
+      return Optional.absent();
     }
 
     @Override
-    protected Optional<T> doProvision(InternalContext context, Dependency<?> currentDependency)
-        throws InternalProvisionException {
-      InternalFactory<? extends T> local = delegate;
-      if (local == null) {
-        return Optional.absent();
-      }
-      Dependency<?> localDependency = targetDependency;
-      T result;
-      try {
-        // currentDependency is Optional<? super T>, so we really just need to set the target
-        // dependency to ? super T, but we are currently setting it to T.  We could hypothetically
-        // make it easier for our delegate to generate proxies by modifying the dependency, but that
-        // would also require us to rewrite the key on each call.  So for now we don't do it.
-        result = local.get(context, localDependency, false);
-      } catch (InternalProvisionException ipe) {
-        throw ipe.addSource(localDependency);
-      }
-      return Optional.fromNullable(result);
+    Optional<T> ofNullable(@Nullable T value) {
+      return Optional.fromNullable(value);
     }
 
     @Override
-    protected Provider<Optional<T>> doMakeProvider(
-        InjectorImpl injector, Dependency<?> dependency) {
-      if (delegate == null) {
-        return InternalFactory.makeProviderFor(Optional.absent(), this);
-      }
-      return InternalFactory.makeDefaultProvider(this, injector, dependency);
+    MethodHandle ofNullableHandle() {
+      return OPTIONAL_FROM_NULLABLE_MH;
     }
 
     @Override
-    protected MethodHandle doGetHandle(LinkageContext context) {
-      if (delegate == null) {
-        return InternalMethodHandles.constantFactoryGetHandle(Optional.absent());
-      }
-      var handle =
-          MethodHandles.insertArguments(
-              delegate.getHandle(context, /* linked= */ false), 1, targetDependency);
-      handle =
-          InternalMethodHandles.catchInternalProvisionExceptionAndRethrowWithSource(
-              handle, targetDependency);
-      return MethodHandles.dropArguments(
-          castReturnToObject(MethodHandles.filterReturnValue(handle, OPTIONAL_FROM_NULLABLE_MH)),
-          1,
-          Dependency.class);
+    boolean isJavaOptional() {
+      return false;
     }
 
     private static final MethodHandle OPTIONAL_FROM_NULLABLE_MH =
         InternalMethodHandles.findStaticOrDie(
             Optional.class, "fromNullable", methodType(Optional.class, Object.class));
-
-    @Override
-    public Set<Dependency<?>> getDependencies() {
-      return bindingSelection.dependencies();
-    }
-
-    @SuppressWarnings("unchecked")
-    @Override
-    public <B, R> R acceptExtensionVisitor(
-        BindingTargetVisitor<B, R> visitor, ProviderInstanceBinding<? extends B> binding) {
-      if (visitor instanceof MultibindingsTargetVisitor) {
-        return ((MultibindingsTargetVisitor<Optional<T>, R>) visitor).visit(this);
-      } else {
-        return visitor.visit(binding);
-      }
-    }
-
-    @Override
-    public Key<Optional<T>> getKey() {
-      return optionalKey;
-    }
 
     @Override
     public Set<Key<?>> getAlternateKeys() {
@@ -588,21 +709,6 @@ public final class RealOptionalBinder<T> implements Module {
       return ImmutableSet.of(
           (Key<?>) key.ofType(optionalOfProvider(typeLiteral)),
           (Key<?>) key.ofType(optionalOfJakartaProvider(typeLiteral)));
-    }
-
-    @Override
-    public Binding<?> getActualBinding() {
-      return bindingSelection.getActualBinding();
-    }
-
-    @Override
-    public Binding<?> getDefaultBinding() {
-      return bindingSelection.getDefaultBinding();
-    }
-
-    @Override
-    public boolean containsElement(Element element) {
-      return bindingSelection.containsElement(element);
     }
   }
 
@@ -629,19 +735,12 @@ public final class RealOptionalBinder<T> implements Module {
     private InitializationState state = InitializationState.UNINITIALIZED;
     private final Key<T> key;
 
-    // Until the injector initializes us, we don't know what our dependencies are,
-    // so initialize to the whole Injector (like Multibinder, and MapBinder indirectly).
-    private ImmutableSet<Dependency<?>> dependencies = MODULE_DEPENDENCIES;
-    private ImmutableSet<Dependency<?>> providerDependencies = MODULE_DEPENDENCIES;
+    // Shared target dependency created during initialization when a target binding exists;
+    // null before initialization or when the optional is absent.
+    @Nullable private Dependency<?> dependency;
 
     /** lazily allocated, by {@link #getBindingName}. */
     private String bindingName;
-
-    /** lazily allocated, by {@link #getKeyForDefaultBinding}. */
-    private Key<T> defaultBindingKey;
-
-    /** lazily allocated, by {@link #getKeyForActualBinding}. */
-    private Key<T> actualBindingKey;
 
     BindingSelection(Key<T> key) {
       this.key = key;
@@ -681,15 +780,10 @@ public final class RealOptionalBinder<T> implements Module {
         actualBinding = userBinding;
       }
       if (binding != null) {
-        dependencies = ImmutableSet.<Dependency<?>>of(Dependency.get(binding.getKey()));
-        providerDependencies =
-            ImmutableSet.<Dependency<?>>of(Dependency.get(providerOf(binding.getKey())));
+        dependency = Dependency.get(binding.getKey());
         // If we are delegating to a binding that is delayed initialize, we need to initialize it
         // now.  This fixes ordering across multibinders which may depend on each other.
         injector.initializeBindingIfDelayed(binding, errors);
-      } else {
-        dependencies = ImmutableSet.of();
-        providerDependencies = ImmutableSet.of();
       }
       checkBindingIsNotRecursive(errors);
       state = InitializationState.INITIALIZED;
@@ -706,17 +800,17 @@ public final class RealOptionalBinder<T> implements Module {
     }
 
     Key<T> getKeyForDefaultBinding() {
-      if (defaultBindingKey == null) {
-        defaultBindingKey = key.withAnnotation(new DefaultImpl(getBindingName()));
-      }
-      return defaultBindingKey;
+      return defaultBinding != null
+          ? defaultBinding.getKey()
+          : key.withAnnotation(new DefaultImpl(getBindingName()));
     }
 
     Key<T> getKeyForActualBinding() {
-      if (actualBindingKey == null) {
-        actualBindingKey = key.withAnnotation(new ActualImpl(getBindingName()));
-      }
-      return actualBindingKey;
+      // actualBinding falls back to userBinding (which lacks @Actual) when setBinding() was not
+      // called; reuse its key only when it actually carries @Actual.
+      return (actualBinding != null && actualBinding.getKey().getAnnotation() instanceof Actual)
+          ? actualBinding.getKey()
+          : key.withAnnotation(new ActualImpl(getBindingName()));
     }
 
     Key<T> getDirectKey() {
@@ -746,11 +840,23 @@ public final class RealOptionalBinder<T> implements Module {
     }
 
     ImmutableSet<Dependency<?>> providerDependencies() {
-      return providerDependencies;
+      if (state == InitializationState.UNINITIALIZED) {
+        return MODULE_DEPENDENCIES;
+      } else if (binding != null) {
+        return ImmutableSet.<Dependency<?>>of(Dependency.get(providerOf(binding.getKey())));
+      } else {
+        return ImmutableSet.of();
+      }
     }
 
     ImmutableSet<Dependency<?>> dependencies() {
-      return dependencies;
+      if (state == InitializationState.UNINITIALIZED) {
+        return MODULE_DEPENDENCIES;
+      } else if (dependency != null) {
+        return ImmutableSet.<Dependency<?>>of(dependency);
+      } else {
+        return ImmutableSet.of();
+      }
     }
 
     /**
@@ -761,7 +867,10 @@ public final class RealOptionalBinder<T> implements Module {
      * returns {@code null}.
      */
     Dependency<?> getDependency() {
-      return Iterables.getOnlyElement(dependencies);
+      if (dependency == null) {
+        throw new NoSuchElementException();
+      }
+      return dependency;
     }
 
     /** Implementation of {@link OptionalBinderBinding#containsElement}. */
@@ -778,13 +887,26 @@ public final class RealOptionalBinder<T> implements Module {
 
       if (element instanceof Binding) {
         TypeLiteral<?> typeLiteral = key.getTypeLiteral();
-        Key<?> elementKey = ((Binding) element).getKey();
+        Key<?> elementKey = ((Binding<?>) element).getKey();
         // if it isn't one of the things we bound directly it might be an actual or default key,
         // or the javax or jakarta aliases of the optional provider.
-        return elementKey.equals(getKeyForActualBinding())
-            || elementKey.equals(getKeyForDefaultBinding())
-            || elementKey.equals(key.ofType(javaOptionalOfJakartaProvider(typeLiteral)))
-            || elementKey.equals(key.ofType(optionalOfJakartaProvider(typeLiteral)));
+        if (elementKey.getAnnotation() instanceof Actual) {
+          return elementKey.equals(getKeyForActualBinding());
+        } else if (elementKey.getAnnotation() instanceof Default) {
+          return elementKey.equals(getKeyForDefaultBinding());
+        } else if (elementKey.getAnnotationType() != key.getAnnotationType()) {
+          return false;
+        }
+        Class<?> rawType = elementKey.getTypeLiteral().getRawType();
+        if (rawType == java.util.Optional.class) {
+          return
+              elementKey.equals(key.ofType(javaOptionalOfJakartaProvider(typeLiteral)));
+        } else if (rawType == Optional.class) {
+          return
+              elementKey.equals(key.ofType(optionalOfJakartaProvider(typeLiteral)));
+        } else {
+          return false;
+        }
       }
       return false; // cannot match;
     }
@@ -816,6 +938,10 @@ public final class RealOptionalBinder<T> implements Module {
       extends InternalProviderInstanceBindingImpl.Factory<P> {
     protected final BindingSelection<T> bindingSelection;
     private boolean initialized = false;
+
+    final boolean isInitialized() {
+      return initialized;
+    }
 
     RealOptionalBinderProviderWithDependencies(BindingSelection<T> bindingSelection) {
       // We need delayed initialization so we can detect jit bindings created by other bindings
@@ -853,7 +979,15 @@ public final class RealOptionalBinder<T> implements Module {
       return doMakeProvider(injector, dependency);
     }
 
-    abstract Provider<P> doMakeProvider(InjectorImpl injector, Dependency<?> dependency);
+    @Override
+    final Provider<P> makeProviderForKey(InjectorImpl injector, Key<?> key) {
+      if (!initialized) {
+        return super.makeProviderForKey(injector, key);
+      }
+      return doMakeProvider(injector, key);
+    }
+
+    abstract Provider<P> doMakeProvider(InjectorImpl injector, Object keyOrDependency);
 
     @Override
     public boolean equals(Object obj) {
