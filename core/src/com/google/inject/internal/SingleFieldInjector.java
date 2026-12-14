@@ -19,20 +19,72 @@ package com.google.inject.internal;
 import static com.google.inject.internal.InternalMethodHandles.castReturnTo;
 import static java.lang.invoke.MethodType.methodType;
 
+import com.google.errorprone.annotations.Keep;
 import com.google.inject.internal.InjectorImpl.JitLimitation;
 import com.google.inject.spi.Dependency;
 import com.google.inject.spi.InjectionPoint;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import java.lang.invoke.VarHandle;
 import java.lang.reflect.Field;
+import java.lang.reflect.InaccessibleObjectException;
 import java.lang.reflect.Modifier;
+import java.util.Arrays;
+import javax.annotation.Nullable;
 
 /** Sets an injectable field. */
 final class SingleFieldInjector implements SingleMemberInjector {
+  private static final int WARMUP_CALLS_BEFORE_METHOD_HANDLE = 1024;
+  private static final Object REFLECTIVE_FALLBACK = new Object();
+  private static final MethodType OBJECT_SETTER_TYPE =
+      methodType(void.class, Object.class, Object.class);
+  private static final VarHandle FAST_STATE;
+
+  static {
+    try {
+      FAST_STATE =
+          MethodHandles.lookup()
+              .findVarHandle(SingleFieldInjector.class, "fastState", Object.class);
+    } catch (ReflectiveOperationException e) {
+      throw new ExceptionInInitializerError(e);
+    }
+  }
+
+  private static final class WarmupStep {
+    final int index;
+
+    WarmupStep(int index) {
+      this.index = index;
+    }
+  }
+
+  /**
+   * Lazily initialized holder so injectors that never warm up an eligible field avoid allocating
+   * steps.
+   */
+  private static final class WarmupSteps {
+    static final WarmupStep[] steps = createSteps();
+
+    private static WarmupStep[] createSteps() {
+      WarmupStep[] created = new WarmupStep[WARMUP_CALLS_BEFORE_METHOD_HANDLE];
+      Arrays.setAll(created, WarmupStep::new);
+      return created;
+    }
+  }
+
   final Field field;
   final InjectionPoint injectionPoint;
   final Dependency<?> dependency;
   final InternalFactory<?> factory;
+
+  /**
+   * Lazy setter state packing the warmup counter and resolved {@link MethodHandle} into a single
+   * slot (keeping {@link SingleFieldInjector} size unchanged). Transitions {@code null ->
+   * WarmupSteps.steps[0..N-1] -> MethodHandle | REFLECTIVE_FALLBACK} monotonically via {@link
+   * #FAST_STATE} CAS for safe publication across concurrent injections.
+   */
+  @Keep volatile Object fastState;
 
   public SingleFieldInjector(InjectorImpl injector, InjectionPoint injectionPoint, Errors errors)
       throws ErrorsException {
@@ -54,14 +106,86 @@ final class SingleFieldInjector implements SingleMemberInjector {
   }
 
   @Override
-  public void inject(InternalContext context, Object o) throws InternalProvisionException {
+  public void injectSingleUse(InternalContext context, Object o) throws InternalProvisionException {
     try {
-      Object value = factory.get(context, dependency, /* linked= */ false);
+      Object value = InternalFactory.peekInvariantValue(factory);
+      if (value == null) {
+        value = factory.get(context, dependency, /* linked= */ false);
+      }
       field.set(o, value);
     } catch (InternalProvisionException e) {
       throw e.addSource(dependency);
     } catch (IllegalAccessException e) {
       throw new AssertionError(e); // a security manager is blocking us, we're hosed
+    }
+  }
+
+  @Override
+  public void inject(InternalContext context, Object o) throws InternalProvisionException {
+    try {
+      Object value = InternalFactory.peekInvariantValue(factory);
+      if (value == null) {
+        value = factory.get(context, dependency, /* linked= */ false);
+      }
+      Object state = this.fastState;
+      if (state instanceof MethodHandle) {
+        try {
+          ((MethodHandle) state).invokeExact(o, value);
+          return;
+        } catch (RuntimeException ignored) {
+          // Fall back to Field.set() to preserve exact IllegalArgumentException / NPE semantics on
+          // null-to-primitive writes, primitive widening, or incompatible receiver/value types.
+        } catch (Error e) {
+          throw e;
+        } catch (Throwable t) {
+          throw new AssertionError(t);
+        }
+      } else if (state != REFLECTIVE_FALLBACK) {
+        advanceWarmupState(state);
+      }
+      field.set(o, value);
+    } catch (InternalProvisionException e) {
+      throw e.addSource(dependency);
+    } catch (IllegalAccessException e) {
+      throw new AssertionError(e); // a security manager is blocking us, we're hosed
+    }
+  }
+
+  /**
+   * Advances the warmup state machine so cold and non-eligible ({@code static}/{@code final}/{@code
+   * volatile}) fields stay on {@link Field#set} without paying {@link
+   * MethodHandles.Lookup#unreflectSetter} initialization cost.
+   */
+  private void advanceWarmupState(@Nullable Object state) {
+    if (state == null) {
+      Object initial = isMethodHandleSetterEligible() ? WarmupSteps.steps[0] : REFLECTIVE_FALLBACK;
+      // CAS avoids resetting an already-advanced or terminal fastState under concurrent first
+      // calls.
+      boolean unused = FAST_STATE.compareAndSet(this, null, initial);
+    } else if (state instanceof WarmupStep) {
+      int next = ((WarmupStep) state).index + 1;
+      Object updated =
+          next < WarmupSteps.steps.length
+              ? WarmupSteps.steps[next]
+              : resolveFieldSetterOrFallback();
+      // CAS avoids regressing a terminal MethodHandle or REFLECTIVE_FALLBACK under concurrent
+      // warmup.
+      boolean unused = FAST_STATE.compareAndSet(this, state, updated);
+    }
+  }
+
+  private boolean isMethodHandleSetterEligible() {
+    int modifiers = field.getModifiers();
+    return !Modifier.isStatic(modifiers)
+        && !Modifier.isFinal(modifiers)
+        && !Modifier.isVolatile(modifiers);
+  }
+
+  private Object resolveFieldSetterOrFallback() {
+    try {
+      return MethodHandles.lookup().unreflectSetter(field).asType(OBJECT_SETTER_TYPE);
+    } catch (IllegalAccessException | SecurityException | InaccessibleObjectException e) {
+      return REFLECTIVE_FALLBACK;
     }
   }
 

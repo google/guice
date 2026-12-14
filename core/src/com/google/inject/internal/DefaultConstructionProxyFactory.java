@@ -21,16 +21,20 @@ import static com.google.inject.internal.InternalMethodHandles.castReturnToObjec
 import static java.lang.invoke.MethodType.methodType;
 
 import com.google.common.collect.ImmutableMap;
+import com.google.inject.internal.SingleParameterInjector.FastInvokeKind;
+import com.google.inject.internal.aop.ClassBuilding;
+import com.google.inject.internal.aop.FastInvoker;
 import com.google.inject.spi.InjectionPoint;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.InaccessibleObjectException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
-import java.lang.reflect.Modifier;
 import java.util.List;
 import java.util.function.BiFunction;
 import java.util.stream.IntStream;
+import javax.annotation.Nullable;
 import org.aopalliance.intercept.MethodInterceptor;
 
 /**
@@ -39,6 +43,8 @@ import org.aopalliance.intercept.MethodInterceptor;
  * @author crazybob@google.com (Bob Lee)
  */
 final class DefaultConstructionProxyFactory<T> implements ConstructionProxyFactory<T> {
+
+  private static final int MAX_SINGLE_USE_MH_PARAM_SLOTS = 253;
 
   private final InjectionPoint injectionPoint;
 
@@ -64,25 +70,14 @@ final class DefaultConstructionProxyFactory<T> implements ConstructionProxyFacto
       }
     }
 
-    if (InternalFlags.isBytecodeGenEnabled()) {
-      try {
-        BiFunction<Object, Object[], Object> fastConstructor =
-            BytecodeGen.fastConstructor(constructor);
-        if (fastConstructor != null) {
-          return new FastClassProxy<T>(injectionPoint, constructor, fastConstructor);
-        }
-      } catch (Exception | LinkageError e) {
-        /* fall-through */
-      }
+    if (InternalFlags.isBytecodeGenEnabled() && ClassBuilding.canFastInvoke(constructor)) {
+      return new FastClassProxy<T>(injectionPoint, constructor);
     }
-    if (!Modifier.isPublic(constructor.getDeclaringClass().getModifiers())
-        || !Modifier.isPublic(constructor.getModifiers())) {
-      constructor.setAccessible(true);
-    }
+    BytecodeGen.setAccessibleIfNonPublic(constructor);
     return new ReflectiveProxy<T>(injectionPoint, constructor);
   }
 
-  private abstract static class DefaultConstructorProxy<T> implements ConstructionProxy<T> {
+  private abstract static class DefaultConstructorProxy<T> extends ConstructionProxy<T> {
     final InjectionPoint injectionPoint;
     final Constructor<T> constructor;
 
@@ -107,44 +102,134 @@ final class DefaultConstructionProxyFactory<T> implements ConstructionProxyFacto
     }
   }
 
-  /** A {@link ConstructionProxy} that uses bytecode generation to invoke the constructor. */
+  /**
+   * A {@link ConstructionProxy} that lazily generates a FastClass on first non-single-use
+   * invocation (using {@link FastInvoker} zero-array dispatch for 0..6 arguments when supported)
+   * and falls back to reflection if FastClass generation is unavailable.
+   */
   private static final class FastClassProxy<T> extends DefaultConstructorProxy<T> {
-    final BiFunction<Object, Object[], Object> fastConstructor;
+    private volatile BiFunction<Object, Object[], Object> fastConstructor;
 
-    FastClassProxy(
-        InjectionPoint injectionPoint,
-        Constructor<T> constructor,
-        BiFunction<Object, Object[], Object> fastConstructor) {
+    FastClassProxy(InjectionPoint injectionPoint, Constructor<T> constructor) {
       super(injectionPoint, constructor);
-      this.fastConstructor = fastConstructor;
+    }
+
+    private BiFunction<Object, Object[], Object> resolveFastConstructor() {
+      BiFunction<Object, Object[], Object> fn = this.fastConstructor;
+      if (fn == null) {
+        fn = BytecodeGen.resolveFastMemberOrFallback(constructor);
+        this.fastConstructor = fn;
+      }
+      return fn;
     }
 
     @Override
-    @SuppressWarnings("unchecked")
+    @SuppressWarnings("unchecked") // FastInvoker returns an instance of T from constructor.
+    T construct(InternalContext context, SingleParameterInjector<?>[] parameterInjectors)
+        throws InternalProvisionException {
+      BiFunction<Object, Object[], Object> fn = resolveFastConstructor();
+      if (fn instanceof FastInvoker) {
+        return (T)
+            SingleParameterInjector.invokeFast(
+                (FastInvoker) fn,
+                /* receiver= */ null,
+                context,
+                parameterInjectors,
+                FastInvokeKind.CONSTRUCTOR,
+                injectionPoint);
+      } else {
+        return super.construct(context, parameterInjectors);
+      }
+    }
+
+    @SuppressWarnings("unchecked") // Single-use MethodHandle was unreflected from Constructor<T>.
+    @Override
+    T constructSingleUse(InternalContext context, SingleParameterInjector<?>[] parameterInjectors)
+        throws InternalProvisionException {
+      if (this.fastConstructor != null) {
+        return construct(context, parameterInjectors);
+      }
+      MethodHandle mh = unreflectConstructorSingleUse(constructor);
+      if (mh != null) {
+        return (T) constructWithMethodHandle(mh, context, parameterInjectors, injectionPoint);
+      } else {
+        Object[] parameters = SingleParameterInjector.getAll(context, parameterInjectors);
+        try {
+          return newInstanceSingleUseFallback(parameters);
+        } catch (InvocationTargetException userException) {
+          Throwable cause =
+              userException.getCause() != null ? userException.getCause() : userException;
+          throw errorInjectingConstructor(cause, injectionPoint);
+        }
+      }
+    }
+
+    @Override
     public T newInstance(Object... arguments) throws InvocationTargetException {
+      return newInstanceReflectiveOrFast(resolveFastConstructor(), arguments);
+    }
+
+    @SuppressWarnings("unchecked") // Single-use MethodHandle was unreflected from Constructor<T>.
+    @Override
+    T newInstanceSingleUse(Object... arguments) throws InvocationTargetException {
+      BiFunction<Object, Object[], Object> fn = this.fastConstructor;
+      if (fn != null) {
+        return newInstanceReflectiveOrFast(fn, arguments);
+      }
+      MethodHandle mh = unreflectConstructorSingleUse(constructor);
+      if (mh != null) {
+        return (T) invokeMethodHandle(mh, arguments);
+      }
+      return newInstanceSingleUseFallback(arguments);
+    }
+
+    private T newInstanceSingleUseFallback(Object... arguments) throws InvocationTargetException {
       try {
-        return (T) fastConstructor.apply(null, arguments);
-      } catch (Throwable e) {
-        throw new InvocationTargetException(e); // match JDK reflection behaviour
+        BytecodeGen.setAccessibleIfNonPublic(constructor);
+        return constructor.newInstance(arguments);
+      } catch (InstantiationException e) {
+        throw new AssertionError(e); // shouldn't happen, we know this is a concrete type
+      } catch (InaccessibleObjectException | SecurityException | IllegalAccessException e) {
+        // e.g. locked JPMS module or SecurityManager: fall back cleanly to FastClass generation.
+        return newInstance(arguments);
+      }
+    }
+
+    @SuppressWarnings("unchecked") // FastClass returns an instance of T from constructor.
+    private T newInstanceReflectiveOrFast(
+        BiFunction<Object, Object[], Object> fn, Object... arguments)
+        throws InvocationTargetException {
+      if (BytecodeGen.isReflectionFallback(fn)) {
+        return newInstanceReflectively(constructor, arguments);
+      } else {
+        try {
+          return (T) fn.apply(null, arguments);
+        } catch (Throwable e) {
+          throw new InvocationTargetException(e); // match JDK reflection behaviour
+        }
       }
     }
 
     @Override
     public MethodHandle getConstructHandle(MethodHandle[] parameterHandles) {
-      var handle =
-          InternalMethodHandles.BIFUNCTION_APPLY_HANDLE
-              .bindTo(fastConstructor)
-              .asType(methodType(Object.class, Object.class, Object[].class));
-      // (Object[])->Object
-      handle = MethodHandles.insertArguments(handle, 0, (Object) null); // no receiver type.
+      BiFunction<Object, Object[], Object> fn = resolveFastConstructor();
+      MethodHandle handle;
+      if (BytecodeGen.isReflectionFallback(fn)) {
+        handle = InternalMethodHandles.newInstanceHandle(constructor);
+      } else {
+        handle =
+            InternalMethodHandles.BIFUNCTION_APPLY_HANDLE
+                .bindTo(fn)
+                .asType(methodType(Object.class, Object.class, Object[].class));
+        // (Object[])->Object
+        handle = MethodHandles.insertArguments(handle, 0, (Object) null); // no receiver type.
+      }
       // catch here so we don't catch errors from our parameters
       handle =
           InternalMethodHandles.catchErrorInConstructorAndRethrowWithSource(handle, injectionPoint);
       // (InternalContext)->Object
-      handle =
-          MethodHandles.filterArguments(
-              handle, 0, InternalMethodHandles.buildObjectArrayFactory(parameterHandles));
-      return handle;
+      return MethodHandles.filterArguments(
+          handle, 0, InternalMethodHandles.buildObjectArrayFactory(parameterHandles));
     }
   }
 
@@ -155,13 +240,7 @@ final class DefaultConstructionProxyFactory<T> implements ConstructionProxyFacto
 
     @Override
     public T newInstance(Object... arguments) throws InvocationTargetException {
-      try {
-        return constructor.newInstance(arguments);
-      } catch (InstantiationException e) {
-        throw new AssertionError(e); // shouldn't happen, we know this is a concrete type
-      } catch (IllegalAccessException e) {
-        throw new AssertionError(e); // a security manager is blocking us, we're hosed
-      }
+      return newInstanceReflectively(constructor, arguments);
     }
 
     @Override
@@ -187,18 +266,28 @@ final class DefaultConstructionProxyFactory<T> implements ConstructionProxyFacto
     MethodHandleProxy(
         InjectionPoint injectionPoint, Constructor<T> constructor, MethodHandle target) {
       super(injectionPoint, constructor);
-      this.target = target;
+      // Fixed-arity prevents varargs constructors from re-wrapping an already-constructed array
+      // arg.
+      this.target = target.isVarargsCollector() ? target.asFixedArity() : target;
+    }
+
+    @SuppressWarnings("unchecked") // MethodHandle was unreflected from Constructor<T>.
+    @Override
+    T construct(InternalContext context, SingleParameterInjector<?>[] parameterInjectors)
+        throws InternalProvisionException {
+      return (T) constructWithMethodHandle(target, context, parameterInjectors, injectionPoint);
     }
 
     @Override
+    T constructSingleUse(InternalContext context, SingleParameterInjector<?>[] parameterInjectors)
+        throws InternalProvisionException {
+      return construct(context, parameterInjectors);
+    }
+
+    @SuppressWarnings("unchecked") // MethodHandle was unreflected from Constructor<T>.
+    @Override
     public T newInstance(Object... arguments) throws InvocationTargetException {
-      try {
-        @SuppressWarnings("unchecked")
-        T t = (T) target.invokeWithArguments(arguments);
-        return t;
-      } catch (Throwable e) {
-        throw new InvocationTargetException(e); // match JDK reflection behaviour
-      }
+      return (T) invokeMethodHandle(target, arguments);
     }
 
     @Override
@@ -216,6 +305,192 @@ final class DefaultConstructionProxyFactory<T> implements ConstructionProxyFacto
       handle = castReturnToObject(handle); // satisfy the signature of the factory type.
       return MethodHandles.permuteArguments(
           handle, InternalMethodHandles.ELEMENT_FACTORY_TYPE, new int[typedHandles.length]);
+    }
+  }
+
+  /**
+   * Resolves {@code parameterInjectors} and invokes fixed-arity constructor {@link MethodHandle}
+   * {@code fixed} without allocating an intermediate {@code Object[]} array for 0..6 arguments.
+   *
+   * <p>Parameter resolution executes outside the target {@code try/catch} so dependency {@link
+   * InternalProvisionException}s propagate directly, while any {@link Throwable} thrown by the
+   * constructor body is wrapped identically to reflective construction.
+   */
+  private static Object constructWithMethodHandle(
+      MethodHandle fixed,
+      InternalContext context,
+      SingleParameterInjector<?>[] parameterInjectors,
+      InjectionPoint injectionPoint)
+      throws InternalProvisionException {
+    int arity = parameterInjectors == null ? 0 : parameterInjectors.length;
+    switch (arity) {
+      case 0:
+        try {
+          return fixed.invoke();
+        } catch (Throwable e) {
+          throw errorInjectingConstructor(e, injectionPoint);
+        }
+      case 1:
+        {
+          Object a0 = parameterInjectors[0].inject(context);
+          try {
+            return fixed.invoke(a0);
+          } catch (Throwable e) {
+            throw errorInjectingConstructor(e, injectionPoint);
+          }
+        }
+      case 2:
+        {
+          Object a0 = parameterInjectors[0].inject(context);
+          Object a1 = parameterInjectors[1].inject(context);
+          try {
+            return fixed.invoke(a0, a1);
+          } catch (Throwable e) {
+            throw errorInjectingConstructor(e, injectionPoint);
+          }
+        }
+      case 3:
+        {
+          Object a0 = parameterInjectors[0].inject(context);
+          Object a1 = parameterInjectors[1].inject(context);
+          Object a2 = parameterInjectors[2].inject(context);
+          try {
+            return fixed.invoke(a0, a1, a2);
+          } catch (Throwable e) {
+            throw errorInjectingConstructor(e, injectionPoint);
+          }
+        }
+      case 4:
+        {
+          Object a0 = parameterInjectors[0].inject(context);
+          Object a1 = parameterInjectors[1].inject(context);
+          Object a2 = parameterInjectors[2].inject(context);
+          Object a3 = parameterInjectors[3].inject(context);
+          try {
+            return fixed.invoke(a0, a1, a2, a3);
+          } catch (Throwable e) {
+            throw errorInjectingConstructor(e, injectionPoint);
+          }
+        }
+      default:
+        return constructMoreWithMethodHandle(fixed, context, parameterInjectors, injectionPoint);
+    }
+  }
+
+  private static Object constructMoreWithMethodHandle(
+      MethodHandle fixed,
+      InternalContext context,
+      SingleParameterInjector<?>[] parameterInjectors,
+      InjectionPoint injectionPoint)
+      throws InternalProvisionException {
+    switch (parameterInjectors.length) {
+      case 5:
+        {
+          Object a0 = parameterInjectors[0].inject(context);
+          Object a1 = parameterInjectors[1].inject(context);
+          Object a2 = parameterInjectors[2].inject(context);
+          Object a3 = parameterInjectors[3].inject(context);
+          Object a4 = parameterInjectors[4].inject(context);
+          try {
+            return fixed.invoke(a0, a1, a2, a3, a4);
+          } catch (Throwable e) {
+            throw errorInjectingConstructor(e, injectionPoint);
+          }
+        }
+      case 6:
+        {
+          Object a0 = parameterInjectors[0].inject(context);
+          Object a1 = parameterInjectors[1].inject(context);
+          Object a2 = parameterInjectors[2].inject(context);
+          Object a3 = parameterInjectors[3].inject(context);
+          Object a4 = parameterInjectors[4].inject(context);
+          Object a5 = parameterInjectors[5].inject(context);
+          try {
+            return fixed.invoke(a0, a1, a2, a3, a4, a5);
+          } catch (Throwable e) {
+            throw errorInjectingConstructor(e, injectionPoint);
+          }
+        }
+      default:
+        {
+          Object[] parameters = SingleParameterInjector.getAll(context, parameterInjectors);
+          try {
+            return fixed.invokeWithArguments(parameters);
+          } catch (Throwable e) {
+            throw errorInjectingConstructor(e, injectionPoint);
+          }
+        }
+    }
+  }
+
+  /**
+   * Unreflects {@code ctor} directly without touching {@link InternalMethodHandles}, so single-use
+   * construction under {@code useMethodHandles=NO} does not trigger {@link InternalMethodHandles}'s
+   * static initializer on cold start.
+   */
+  @Nullable
+  private static MethodHandle unreflectConstructorSingleUse(Constructor<?> ctor) {
+    int paramSlots =
+        1; // Reserve 1 slot for `this` plus 2 for long/double (matching InternalMethodHandles).
+    for (Class<?> param : ctor.getParameterTypes()) {
+      paramSlots += (param == long.class || param == double.class) ? 2 : 1;
+    }
+    if (paramSlots > MAX_SINGLE_USE_MH_PARAM_SLOTS) {
+      return null;
+    }
+    try {
+      BytecodeGen.setAccessibleIfNonPublic(ctor);
+      MethodHandle mh = MethodHandles.lookup().unreflectConstructor(ctor);
+      return mh.isVarargsCollector() ? mh.asFixedArity() : mh;
+    } catch (IllegalAccessException
+        | IllegalArgumentException
+        | SecurityException
+        | InaccessibleObjectException e) {
+      return null;
+    }
+  }
+
+  private static <T> T newInstanceReflectively(Constructor<T> constructor, Object... arguments)
+      throws InvocationTargetException {
+    try {
+      return constructor.newInstance(arguments);
+    } catch (InstantiationException e) {
+      throw new AssertionError(e); // shouldn't happen, we know this is a concrete type
+    } catch (IllegalAccessException e) {
+      throw new AssertionError(e); // a security manager is blocking us, we're hosed
+    }
+  }
+
+  private static InternalProvisionException errorInjectingConstructor(
+      Throwable cause, InjectionPoint injectionPoint) {
+    return InternalProvisionException.errorInjectingConstructor(cause).addSource(injectionPoint);
+  }
+
+  private static Object invokeMethodHandle(MethodHandle mh, @Nullable Object... arguments)
+      throws InvocationTargetException {
+    int length = arguments == null ? 0 : arguments.length;
+    try {
+      switch (length) {
+        case 0:
+          return mh.invoke();
+        case 1:
+          return mh.invoke(arguments[0]);
+        case 2:
+          return mh.invoke(arguments[0], arguments[1]);
+        case 3:
+          return mh.invoke(arguments[0], arguments[1], arguments[2]);
+        case 4:
+          return mh.invoke(arguments[0], arguments[1], arguments[2], arguments[3]);
+        case 5:
+          return mh.invoke(arguments[0], arguments[1], arguments[2], arguments[3], arguments[4]);
+        case 6:
+          return mh.invoke(
+              arguments[0], arguments[1], arguments[2], arguments[3], arguments[4], arguments[5]);
+        default:
+          return mh.invokeWithArguments(arguments);
+      }
+    } catch (Throwable e) {
+      throw new InvocationTargetException(e); // match JDK reflection behaviour
     }
   }
 }

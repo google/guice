@@ -30,6 +30,9 @@ import com.google.inject.Key;
 import com.google.inject.PrivateBinder;
 import com.google.inject.Provides;
 import com.google.inject.internal.InternalProviderInstanceBindingImpl.InitializationTiming;
+import com.google.inject.internal.SingleParameterInjector.FastInvokeKind;
+import com.google.inject.internal.aop.ClassBuilding;
+import com.google.inject.internal.aop.FastInvoker;
 import com.google.inject.internal.util.StackTraceElements;
 import com.google.inject.spi.BindingTargetVisitor;
 import com.google.inject.spi.Dependency;
@@ -46,6 +49,7 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.Set;
 import java.util.function.BiFunction;
+import javax.annotation.Nullable;
 
 /**
  * A provider that invokes a method and returns its result.
@@ -70,7 +74,6 @@ public abstract class ProviderMethod<T> extends InternalProviderInstanceBindingI
       Class<? extends Annotation> scopeAnnotation,
       boolean skipFastClassGeneration,
       Annotation annotation) {
-    int modifiers = method.getModifiers();
     if (InternalFlags.getUseMethodHandlesOption()) {
       // `unreflect` fails if the method is not public and there is either a security manager
       // blocking access (very rare) or application has set up modules that are not open.
@@ -90,22 +93,14 @@ public abstract class ProviderMethod<T> extends InternalProviderInstanceBindingI
       }
       // fall through to fast class generation.
     }
-    if (InternalFlags.isBytecodeGenEnabled() && !skipFastClassGeneration) {
-      try {
-        BiFunction<Object, Object[], Object> fastMethod = BytecodeGen.fastMethod(method);
-        if (fastMethod != null) {
-          return new FastClassProviderMethod<T>(
-              key, method, instance, dependencies, scopeAnnotation, annotation, fastMethod);
-        }
-      } catch (Exception | LinkageError e) {
-        /* fall-through */
-      }
+    if (InternalFlags.isBytecodeGenEnabled()
+        && !skipFastClassGeneration
+        && ClassBuilding.canFastInvokeMethod(method)) {
+      return new FastClassProviderMethod<T>(
+          key, method, instance, dependencies, scopeAnnotation, annotation);
     }
 
-    if (!Modifier.isPublic(modifiers)
-        || !Modifier.isPublic(method.getDeclaringClass().getModifiers())) {
-      method.setAccessible(true);
-    }
+    BytecodeGen.setAccessibleIfNonPublic(method);
 
     return new ReflectionProviderMethod<T>(
         key, method, instance, dependencies, scopeAnnotation, annotation);
@@ -116,7 +111,15 @@ public abstract class ProviderMethod<T> extends InternalProviderInstanceBindingI
 
   private final Key<T> key;
   private final Class<? extends Annotation> scopeAnnotation;
-  private final ImmutableSet<Dependency<?>> dependencies;
+
+  /**
+   * Dependencies before {@link #initialize(InjectorImpl, Errors)} succeeds; cleared afterward so we
+   * do not permanently retain the {@link ImmutableSet} (and any cached {@code asList()} view), and
+   * lazily reconstructed from {@link #parameterInjectors} if {@link #getDependencies()} is called.
+   * Volatile to safely publish {@link #parameterInjectors} before clearing to {@code null}.
+   */
+  @Nullable private volatile ImmutableSet<Dependency<?>> dependencies;
+
   private final boolean exposed;
   private final Annotation annotation;
   private int circularFactoryId;
@@ -191,8 +194,12 @@ public abstract class ProviderMethod<T> extends InternalProviderInstanceBindingI
 
   @Override
   void initialize(InjectorImpl injector, Errors errors) throws ErrorsException {
-    parameterInjectors = injector.getParametersInjectors(dependencies.asList(), errors);
+    parameterInjectors = injector.getParametersInjectors(dependencies, errors);
     circularFactoryId = injector.circularFactoryIdFactory.next();
+    // Clear only after getParametersInjectors succeeds without throwing ErrorsException so failed
+    // injector creation and pre-initialization SPI callers still observe the original dependencies.
+    // This volatile write also publishes parameterInjectors to concurrent getDependencies() calls.
+    dependencies = null;
   }
 
   @Override
@@ -270,7 +277,24 @@ public abstract class ProviderMethod<T> extends InternalProviderInstanceBindingI
 
   @Override
   public Set<Dependency<?>> getDependencies() {
-    return dependencies;
+    ImmutableSet<Dependency<?>> deps = dependencies;
+    if (deps != null) {
+      return deps;
+    } else {
+      // Volatile read of dependencies == null above synchronizes-with the write in initialize(),
+      // guaranteeing visibility of parameterInjectors and each SingleParameterInjector.
+      SingleParameterInjector<?>[] injectors = parameterInjectors;
+      if (injectors == null || injectors.length == 0) {
+        return ImmutableSet.of();
+      } else {
+        ImmutableSet.Builder<Dependency<?>> builder =
+            ImmutableSet.builderWithExpectedSize(injectors.length);
+        for (SingleParameterInjector<?> injector : injectors) {
+          builder.add(injector.getDependency());
+        }
+        return builder.build();
+      }
+    }
   }
 
   @Override
@@ -317,11 +341,12 @@ public abstract class ProviderMethod<T> extends InternalProviderInstanceBindingI
   }
 
   /**
-   * A {@link ProviderMethod} implementation that uses bytecode generation to invoke the provider
-   * method.
+   * A {@link ProviderMethod} implementation that lazily generates a FastClass on first invocation
+   * (using {@link FastInvoker} zero-array dispatch for 0..6 arguments when supported) and falls
+   * back to reflection if FastClass generation is unavailable.
    */
   private static final class FastClassProviderMethod<T> extends ProviderMethod<T> {
-    final BiFunction<Object, Object[], Object> fastMethod;
+    private volatile BiFunction<Object, Object[], Object> fastMethod;
 
     FastClassProviderMethod(
         Key<T> key,
@@ -329,37 +354,96 @@ public abstract class ProviderMethod<T> extends InternalProviderInstanceBindingI
         Object instance,
         ImmutableSet<Dependency<?>> dependencies,
         Class<? extends Annotation> scopeAnnotation,
-        Annotation annotation,
-        BiFunction<Object, Object[], Object> fastMethod) {
+        Annotation annotation) {
       super(key, method, instance, dependencies, scopeAnnotation, annotation);
-      this.fastMethod = fastMethod;
     }
 
-    @SuppressWarnings("unchecked")
+    private BiFunction<Object, Object[], Object> resolveFastMethod() {
+      BiFunction<Object, Object[], Object> fn = this.fastMethod;
+      if (fn == null) {
+        fn = BytecodeGen.resolveFastMemberOrFallback(method);
+        this.fastMethod = fn;
+      }
+      return fn;
+    }
+
+    @SuppressWarnings("unchecked") // FastInvoker returns T as declared by method.
     @Override
-    public T doProvision(Object[] parameters) throws InvocationTargetException {
+    protected T doProvision(InternalContext context, Dependency<?> dependency)
+        throws InternalProvisionException {
+      BiFunction<Object, Object[], Object> fn;
       try {
-        return (T) fastMethod.apply(instance, parameters);
-      } catch (Throwable e) {
-        throw new InvocationTargetException(e); // match JDK reflection behaviour
+        fn = resolveFastMethod();
+      } catch (Throwable unexpected) {
+        context.finishConstruction(super.circularFactoryId, null);
+        throw InternalProvisionException.errorInProvider(unexpected).addSource(getSource());
+      }
+      if (!(fn instanceof FastInvoker)) {
+        return super.doProvision(context, dependency);
+      }
+      T t = null;
+      try {
+        t =
+            (T)
+                SingleParameterInjector.invokeFast(
+                    (FastInvoker) fn,
+                    instance,
+                    context,
+                    super.parameterInjectors,
+                    FastInvokeKind.PROVIDER,
+                    /* source= */ null);
+        if (t == null && !dependency.isNullable()) {
+          InternalProvisionException.onNullInjectedIntoNonNullableDependency(
+              getMethod(), dependency);
+        }
+        return t;
+      } catch (InternalProvisionException e) {
+        throw e.addSource(getSource());
+      } catch (Throwable unexpected) {
+        throw InternalProvisionException.errorInProvider(unexpected).addSource(getSource());
+      } finally {
+        context.finishConstruction(super.circularFactoryId, t);
+      }
+    }
+
+    @SuppressWarnings("unchecked") // FastClass and reflection return T as declared by method.
+    @Override
+    public T doProvision(Object[] parameters)
+        throws IllegalAccessException, InvocationTargetException {
+      BiFunction<Object, Object[], Object> fn = resolveFastMethod();
+      if (BytecodeGen.isReflectionFallback(fn)) {
+        return (T) method.invoke(instance, parameters);
+      } else {
+        try {
+          return (T) fn.apply(instance, parameters);
+        } catch (Throwable e) {
+          throw new InvocationTargetException(e); // match JDK reflection behaviour
+        }
       }
     }
 
     @Override
     MethodHandle doProvisionHandle(MethodHandle[] parameters) {
-      // We can hit this case if the method is package private and we are using bytecode gen but
-      // a security manager is installed that blocks access to `setAccessible`.
-      // (Object[]) -> Object
-      var apply =
-          MethodHandles.insertArguments(BIFUNCTION_APPLY_HANDLE.bindTo(fastMethod), 0, instance)
-              // Cast the parameter type to be an Object array
-              .asType(methodType(Object.class, Object[].class));
-
+      BiFunction<Object, Object[], Object> fn = resolveFastMethod();
+      MethodHandle handle;
+      if (BytecodeGen.isReflectionFallback(fn)) {
+        // (Object, Object[]) -> Object
+        handle = InternalMethodHandles.invokeHandle(method);
+        // insert the instance
+        // (Object[]) -> Object
+        handle = MethodHandles.insertArguments(handle, 0, instance);
+      } else {
+        // We can hit this case if the method is package private and we are using bytecode gen but
+        // a security manager is installed that blocks access to `setAccessible`.
+        // (Object[]) -> Object
+        handle =
+            MethodHandles.insertArguments(BIFUNCTION_APPLY_HANDLE.bindTo(fn), 0, instance)
+                // Cast the parameter type to be an Object array
+                .asType(methodType(Object.class, Object[].class));
+      }
       // (InternalContext) -> Object
-      apply =
-          MethodHandles.filterArguments(
-              apply, 0, InternalMethodHandles.buildObjectArrayFactory(parameters));
-      return apply;
+      return MethodHandles.filterArguments(
+          handle, 0, InternalMethodHandles.buildObjectArrayFactory(parameters));
     }
   }
 
@@ -427,6 +511,11 @@ public abstract class ProviderMethod<T> extends InternalProviderInstanceBindingI
         Annotation annotation,
         MethodHandle providerMethod) {
       super(key, method, instance, dependencies, scopeAnnotation, annotation);
+      if (providerMethod.isVarargsCollector()) {
+        // Fixed-arity prevents static varargs handles from re-wrapping the Object[] args array
+        // when invoked via invokeWithArguments(Object[]).
+        providerMethod = providerMethod.asFixedArity();
+      }
       if (!Modifier.isStatic(method.getModifiers())) {
         providerMethod = providerMethod.bindTo(instance);
       }

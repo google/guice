@@ -77,6 +77,11 @@ public class SingletonScope implements Scope {
   private static final CycleDetectingLockFactory<Key<?>> cycleDetectingLockFactory =
       new CycleDetectingLockFactory<Key<?>>();
 
+  /** Creates a cycle-detecting creation lock for a singleton {@code key}. */
+  static CycleDetectingLock<Key<?>> createLock(Key<?> key) {
+    return cycleDetectingLockFactory.create(key);
+  }
+
   /**
    * Provides singleton scope with the following properties:
    *
@@ -125,17 +130,11 @@ public class SingletonScope implements Scope {
       DelegatingInvocationHandler invocationHandler;
 
       /**
-       * For each binding there is a separate lock that we hold during object creation.
-       *
-       * <p>Locking strategy: singleton instance creation.
-       *
-       * <ul>
-       *   <li>allows to guarantee only one instance per singleton,
-       *   <li>special type of a lock, that prevents potential deadlocks,
-       *   <li>guards constructionContext for all operations except proxy creation
-       * </ul>
+       * For each binding there is a separate lock that we hold during object creation. Allocated
+       * lazily on first initialization and cleared once {@link #instance} is published so
+       * long-lived singletons do not retain lock objects.
        */
-      final CycleDetectingLock<Key<?>> creationLock = cycleDetectingLockFactory.create(key);
+      @Nullable volatile CycleDetectingLock<Key<?>> creationLock;
 
       /**
        * The singleton provider needs a reference back to the injector, in order to get ahold of
@@ -149,6 +148,31 @@ public class SingletonScope implements Scope {
           injector = ((ProviderToInternalFactoryAdapter) creator).getInjector();
         } else {
           injector = null;
+        }
+      }
+
+      /*
+       * Returns the per-binding creation lock, creating it lazily under {@code proxyCycleLock}, or
+       * {@code null} if {@link #instance} has already been published.
+       */
+      @Nullable
+      private CycleDetectingLock<Key<?>> getOrCreateLock() {
+        CycleDetectingLock<Key<?>> lock = creationLock;
+        if (lock != null) {
+          return lock;
+        } else {
+          synchronized (proxyCycleLock) {
+            if (instance != null) {
+              return null;
+            } else {
+              lock = creationLock;
+              if (lock == null) {
+                lock = createLock(key);
+                creationLock = lock;
+              }
+              return lock;
+            }
+          }
         }
       }
 
@@ -166,86 +190,104 @@ public class SingletonScope implements Scope {
           // Handle injector being null, which can happen when users call Scoping.scope themselves
           final InternalContext context = injector == null ? null : injector.getLocalContext();
           // acquire lock for current binding to initialize an instance
-          final ListMultimap<Thread, Key<?>> locksCycle =
-              creationLock.lockOrDetectPotentialLocksCycle();
+          final CycleDetectingLock<Key<?>> lock = getOrCreateLock();
+          if (lock != null) {
+            final ListMultimap<Thread, Key<?>> locksCycle = lock.lockOrDetectPotentialLocksCycle();
 
-          if (locksCycle.isEmpty()) {
-            // this thread now owns creation of an instance
-            try {
-              // intentionally reread volatile variable to prevent double initialization
-              if (instance == null) {
-                // creator throwing an exception can cause circular proxies created in
-                // different thread to never be resolved, just a warning
-                T provided = creator.get();
-                Object providedNotNull = provided == null ? NULL : provided;
-
-                // scope called recursively can initialize instance as a side effect
+            if (locksCycle.isEmpty()) {
+              // this thread now owns creation of an instance
+              try {
+                // intentionally reread volatile variable to prevent double initialization
                 if (instance == null) {
-                  // instance is still not initialized, so we can proceed
+                  // creator throwing an exception can cause circular proxies created in
+                  // different thread to never be resolved, just a warning
+                  T provided = creator.get();
+                  Object providedNotNull = provided == null ? NULL : provided;
 
-                  // don't remember proxies created by Guice on circular dependency
-                  // detection within the same thread; they are not real instances to cache
-                  if (Scopes.isCircularProxy(provided)) {
-                    return provided;
-                  }
+                  // scope called recursively can initialize instance as a side effect
+                  if (instance == null) {
+                    // instance is still not initialized, so we can proceed
 
-                  synchronized (proxyCycleLock) {
-                    // guarantee thread-safety for instance and proxies initialization
-                    instance = providedNotNull;
-                    if (invocationHandler != null) {
-                      invocationHandler.setDelegate(provided);
-                      invocationHandler = null;
+                    // don't remember proxies created by Guice on circular dependency
+                    // detection within the same thread; they are not real instances to cache
+                    if (Scopes.isCircularProxy(provided)) {
+                      return provided;
                     }
+
+                    synchronized (proxyCycleLock) {
+                      // Resolve any proxy delegate before publishing `instance`, then clear
+                      // `creationLock` under the same monitor so late readers in getOrCreateLock()
+                      // observe `instance != null` instead of re-allocating the lock.
+                      if (invocationHandler != null) {
+                        invocationHandler.setDelegate(provided);
+                        invocationHandler = null;
+                      }
+                      instance = providedNotNull;
+                      creationLock = null;
+                    }
+                  } else {
+                    // safety assert in case instance was initialized
+                    @SuppressWarnings(
+                        "ReferenceEquality") // intentional identity check for recursive singleton
+                    boolean sameInstance = instance == providedNotNull;
+                    Preconditions.checkState(
+                        sameInstance,
+                        "Singleton is called recursively returning different results");
                   }
-                } else {
-                  // safety assert in case instance was initialized
-                  Preconditions.checkState(
-                      instance == providedNotNull,
-                      "Singleton is called recursively returning different results");
                 }
+              } finally {
+                // always release our creation lock, even on failures
+                lock.unlock();
               }
-            } finally {
-              // always release our creation lock, even on failures
-              creationLock.unlock();
-            }
-          } else {
-            if (context == null) {
-              throw new ProvisionException(
-                  ImmutableList.of(createCycleDependenciesMessage(locksCycle, null)));
-            }
-            // potential deadlock detected, creation lock is not taken by this thread
-            synchronized (proxyCycleLock) {
-              // guarantee thread-safety for instance and proxies initialization
-              if (instance == null) {
-                // creating a proxy to satisfy circular dependency across several threads
-                Dependency<?> dependency =
-                    Preconditions.checkNotNull(
-                        context.getDependency(), "internalContext.getDependency()");
-                Class<?> rawType = dependency.getKey().getTypeLiteral().getRawType();
+            } else {
+              if (injector == null) {
+                throw new ProvisionException(
+                    ImmutableList.of(createCycleDependenciesMessage(locksCycle, null)));
+              }
+              // potential deadlock detected, creation lock is not taken by this thread
+              synchronized (proxyCycleLock) {
+                // guarantee thread-safety for instance and proxies initialization
+                if (instance == null) {
+                  // creating a proxy to satisfy circular dependency across several threads
+                  Object dependencyOwner = context != null ? context.getDependencyOwner() : null;
+                  @SuppressWarnings(
+                      "ReferenceEquality") // identity ownership check vs scope adapter
+                  Dependency<?> dependency =
+                      (context != null && (dependencyOwner == null || dependencyOwner == creator))
+                          ? context.getDependency()
+                          : null;
+                  Class<?> rawType =
+                      dependency != null
+                          ? dependency.getKey().getTypeLiteral().getRawType()
+                          : key.getTypeLiteral().getRawType();
+                  boolean circularProxiesEnabled =
+                      context != null
+                          ? context.areCircularProxiesEnabled()
+                          : !injector.options.disableCircularProxies;
 
-                try {
-                  if (!context.areCircularProxiesEnabled()) {
-                    throw InternalProvisionException.circularDependenciesDisabled(rawType);
-                  }
-                  if (!rawType.isInterface()) {
-                    throw InternalProvisionException.cannotProxyClass(rawType);
-                  }
+                  try {
+                    if (!circularProxiesEnabled) {
+                      throw InternalProvisionException.circularDependenciesDisabled(rawType);
+                    } else if (!rawType.isInterface()) {
+                      throw InternalProvisionException.cannotProxyClass(rawType);
+                    }
 
-                  if (invocationHandler == null) {
-                    invocationHandler = new DelegatingInvocationHandler();
-                  }
+                    if (invocationHandler == null) {
+                      invocationHandler = new DelegatingInvocationHandler();
+                    }
 
-                  @SuppressWarnings("unchecked")
-                  T proxy = (T) BytecodeGen.newCircularProxy(rawType, invocationHandler);
-                  return proxy;
-                } catch (InternalProvisionException e) {
-                  // best effort to create a rich error message
-                  Message proxyCreationError = Iterables.getOnlyElement(e.getErrors());
-                  Message cycleDependenciesMessage =
-                      createCycleDependenciesMessage(locksCycle, proxyCreationError);
-                  // adding stack trace generated by us in addition to a standard one
-                  throw new ProvisionException(
-                      ImmutableList.of(cycleDependenciesMessage, proxyCreationError));
+                    @SuppressWarnings("unchecked") // rawType is assignable to T
+                    T proxy = (T) BytecodeGen.newCircularProxy(rawType, invocationHandler);
+                    return proxy;
+                  } catch (InternalProvisionException e) {
+                    // best effort to create a rich error message
+                    Message proxyCreationError = Iterables.getOnlyElement(e.getErrors());
+                    Message cycleDependenciesMessage =
+                        createCycleDependenciesMessage(locksCycle, proxyCreationError);
+                    // adding stack trace generated by us in addition to a standard one
+                    throw new ProvisionException(
+                        ImmutableList.of(cycleDependenciesMessage, proxyCreationError));
+                  }
                 }
               }
             }
@@ -270,53 +312,53 @@ public class SingletonScope implements Scope {
         }
       }
 
-      /**
-       * Helper method to create beautiful and rich error descriptions. Best effort and slow. Tries
-       * its best to provide dependency information from injectors currently available in a global
-       * internal context.
-       *
-       * <p>The main thing being done is creating a list of Dependencies involved into lock cycle
-       * across all the threads involved. This is a structure we're creating:
-       *
-       * <pre>
-       * { Current Thread, C.class, B.class, Other Thread, B.class, C.class, Current Thread }
-       * To be inserted in the beginning by Guice: { A.class, B.class, C.class }
-       * </pre>
-       *
-       * When we're calling Guice to create A and it fails in the deadlock while trying to create C,
-       * which is being created by another thread, which waits for B. List would be reversed before
-       * printing it to the end user.
-       */
-      private Message createCycleDependenciesMessage(
-          ListMultimap<Thread, Key<?>> locksCycle, @Nullable Message proxyCreationError) {
-        // this is the main thing that we'll show in an error message,
-        // current thread is populate by Guice
-        StringBuilder sb = new StringBuilder();
-        Formatter fmt = new Formatter(sb);
-        fmt.format("Encountered circular dependency spanning several threads.");
-        if (proxyCreationError != null) {
-          fmt.format(" %s", proxyCreationError.getMessage());
-        }
-        fmt.format("\n");
-        for (Thread lockedThread : locksCycle.keySet()) {
-          List<Key<?>> lockedKeys = locksCycle.get(lockedThread);
-          fmt.format("%s is holding locks the following singletons in the cycle:\n", lockedThread);
-          for (Key<?> lockedKey : lockedKeys) {
-            fmt.format("%s\n", Errors.convert(lockedKey));
-          }
-          for (StackTraceElement traceElement : lockedThread.getStackTrace()) {
-            fmt.format("\tat %s\n", traceElement);
-          }
-        }
-        fmt.close();
-        return new Message(Thread.currentThread(), sb.toString());
-      }
-
       @Override
       public String toString() {
         return String.format("%s[%s]", creator, Scopes.SINGLETON);
       }
     };
+  }
+
+  /**
+   * Helper method to create beautiful and rich error descriptions. Best effort and slow. Tries its
+   * best to provide dependency information from injectors currently available in a global internal
+   * context.
+   *
+   * <p>The main thing being done is creating a list of Dependencies involved into lock cycle across
+   * all the threads involved. This is a structure we're creating:
+   *
+   * <pre>
+   * { Current Thread, C.class, B.class, Other Thread, B.class, C.class, Current Thread }
+   * To be inserted in the beginning by Guice: { A.class, B.class, C.class }
+   * </pre>
+   *
+   * When we're calling Guice to create A and it fails in the deadlock while trying to create C,
+   * which is being created by another thread, which waits for B. List would be reversed before
+   * printing it to the end user.
+   */
+  static Message createCycleDependenciesMessage(
+      ListMultimap<Thread, Key<?>> locksCycle, @Nullable Message proxyCreationError) {
+    // this is the main thing that we'll show in an error message,
+    // current thread is populate by Guice
+    StringBuilder sb = new StringBuilder();
+    Formatter fmt = new Formatter(sb);
+    fmt.format("Encountered circular dependency spanning several threads.");
+    if (proxyCreationError != null) {
+      fmt.format(" %s", proxyCreationError.getMessage());
+    }
+    fmt.format("\n");
+    for (Thread lockedThread : locksCycle.keySet()) {
+      List<Key<?>> lockedKeys = locksCycle.get(lockedThread);
+      fmt.format("%s is holding locks the following singletons in the cycle:\n", lockedThread);
+      for (Key<?> lockedKey : lockedKeys) {
+        fmt.format("%s\n", Errors.convert(lockedKey));
+      }
+      for (StackTraceElement traceElement : lockedThread.getStackTrace()) {
+        fmt.format("\tat %s\n", traceElement);
+      }
+    }
+    fmt.close();
+    return new Message(Thread.currentThread(), sb.toString());
   }
 
   @Override

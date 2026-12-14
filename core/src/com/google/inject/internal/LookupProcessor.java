@@ -16,8 +16,10 @@
 
 package com.google.inject.internal;
 
+import com.google.inject.Key;
 import com.google.inject.MembersInjector;
 import com.google.inject.Provider;
+import com.google.inject.spi.Dependency;
 import com.google.inject.spi.MembersInjectorLookup;
 import com.google.inject.spi.ProviderLookup;
 
@@ -48,10 +50,15 @@ final class LookupProcessor extends AbstractProcessor {
   }
 
   @Override
+  @SuppressWarnings("unchecked") // keyOrDependency carries T from ProviderLookup<T>
   public <T> Boolean visit(ProviderLookup<T> lookup) {
     // ensure the provider can be created and initialize the delegate.
     try {
-      Provider<T> provider = injector.getProviderOrThrow(lookup.getDependency(), errors);
+      Object keyOrDependency = lookup.getKeyOrDependency(GuiceInternal.GUICE_INTERNAL);
+      Provider<T> provider =
+          (keyOrDependency instanceof Key)
+              ? injector.getProviderForKeyOrThrow((Key<T>) keyOrDependency, errors)
+              : injector.getProviderOrThrow((Dependency<T>) keyOrDependency, errors);
       lookup.initializeDelegate(provider);
     } catch (ErrorsException e) {
       errors.merge(e.getErrors()); // TODO: source

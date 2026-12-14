@@ -54,6 +54,7 @@ import com.google.inject.Stage;
 import com.google.inject.TypeLiteral;
 import com.google.inject.multibindings.MapBinder;
 import com.google.inject.multibindings.Multibinder;
+import com.google.inject.multibindings.MultibinderBinding;
 import com.google.inject.multibindings.OptionalBinder;
 import com.google.inject.name.Named;
 import com.google.inject.name.Names;
@@ -63,6 +64,7 @@ import com.google.inject.spi.Elements;
 import com.google.inject.spi.HasDependencies;
 import com.google.inject.spi.InstanceBinding;
 import com.google.inject.spi.LinkedKeyBinding;
+import com.google.inject.spi.ProviderInstanceBinding;
 import com.google.inject.util.Modules;
 import com.google.inject.util.Providers;
 import com.google.inject.util.Types;
@@ -1613,6 +1615,125 @@ public class MultibinderTest extends TestCase {
     } catch (CreationException e) {
       assertTrue(e.getMessage().contains("Set<? extends String> was bound multiple times"));
     }
+  }
+
+  private static Module createLazySpiTestModule() {
+    return new AbstractModule() {
+      @Override
+      protected void configure() {
+        Multibinder<String> primary = Multibinder.newSetBinder(binder(), String.class);
+        primary.permitDuplicates();
+        primary.addBinding().toInstance("a");
+        primary.addBinding().toInstance("b");
+
+        Multibinder<String> other =
+            Multibinder.newSetBinder(binder(), String.class, named("other"));
+        other.addBinding().toInstance("c");
+
+        Multibinder.newSetBinder(binder(), Integer.class); // empty
+        bind(Boolean.class).annotatedWith(named("unrelated")).toInstance(true);
+      }
+    };
+  }
+
+  public void testLazyDependencies_preInitElements_dependOnInjector() {
+    Key<Set<String>> setKey = new Key<Set<String>>() {};
+    Key<Collection<Provider<String>>> providersKey = new Key<Collection<Provider<String>>>() {};
+    Dependency<?> injectorDep = Dependency.get(Key.get(Injector.class));
+    int checkedPreInit = 0;
+
+    for (Element element : Elements.getElements(createLazySpiTestModule())) {
+      if (element instanceof ProviderInstanceBinding) {
+        ProviderInstanceBinding<?> pib = (ProviderInstanceBinding<?>) element;
+        if (pib.getKey().equals(setKey) || pib.getKey().equals(providersKey)) {
+          assertThat(pib.getDependencies()).containsExactly(injectorDep);
+          checkedPreInit++;
+        }
+      }
+    }
+
+    assertEquals(2, checkedPreInit);
+  }
+
+  public void testLazyDependencies_postInitProduction_returnsExpectedDependencies() {
+    Injector injector = Guice.createInjector(Stage.PRODUCTION, createLazySpiTestModule());
+    ProviderInstanceBinding<?> setBinding =
+        (ProviderInstanceBinding<?>) injector.getBinding(new Key<Set<String>>() {});
+    ProviderInstanceBinding<?> providersBinding =
+        (ProviderInstanceBinding<?>)
+            injector.getBinding(new Key<Collection<Provider<String>>>() {});
+    Collector collector = new Collector();
+    setBinding.acceptTargetVisitor(collector);
+    MultibinderBinding<?> spi = collector.setbinding;
+    assertNotNull(spi);
+
+    ImmutableSet.Builder<Dependency<?>> expectedValueDeps = ImmutableSet.builder();
+    ImmutableSet.Builder<Dependency<?>> expectedProviderDeps = ImmutableSet.builder();
+    for (Binding<?> elementBinding : spi.getElements()) {
+      Key<?> elementKey = elementBinding.getKey();
+      expectedValueDeps.add(Dependency.get(elementKey));
+      expectedProviderDeps.add(Dependency.get(elementKey.ofType(Types.providerOf(String.class))));
+    }
+
+    assertThat(setBinding.getDependencies()).containsExactlyElementsIn(expectedValueDeps.build());
+    assertThat(providersBinding.getDependencies())
+        .containsExactlyElementsIn(expectedProviderDeps.build());
+  }
+
+  public void testLazyDependencies_postInitEmpty_returnsEmptyDependencies() {
+    Injector injector = Guice.createInjector(Stage.PRODUCTION, createLazySpiTestModule());
+    ProviderInstanceBinding<?> emptySetBinding =
+        (ProviderInstanceBinding<?>) injector.getBinding(new Key<Set<Integer>>() {});
+    ProviderInstanceBinding<?> emptyProvidersBinding =
+        (ProviderInstanceBinding<?>)
+            injector.getBinding(new Key<Collection<Provider<Integer>>>() {});
+
+    assertThat(emptySetBinding.getDependencies()).isEmpty();
+    assertThat(emptyProvidersBinding.getDependencies()).isEmpty();
+  }
+
+  public void testContainsElement_matchesOwnedAndElementBindings() {
+    Injector injector = Guice.createInjector(Stage.PRODUCTION, createLazySpiTestModule());
+    ProviderInstanceBinding<?> setBinding =
+        (ProviderInstanceBinding<?>) injector.getBinding(new Key<Set<String>>() {});
+    Collector collector = new Collector();
+    setBinding.acceptTargetVisitor(collector);
+    MultibinderBinding<?> spi = collector.setbinding;
+    assertNotNull(spi);
+
+    assertTrue(spi.containsElement(setBinding));
+    for (Key<?> altKey : spi.getAlternateSetKeys()) {
+      assertTrue(
+          "Expected containsElement for " + altKey,
+          spi.containsElement(injector.getBinding(altKey)));
+    }
+    for (Binding<?> elementBinding : spi.getElements()) {
+      assertTrue(spi.containsElement(elementBinding));
+    }
+  }
+
+  public void testContainsElement_rejectsOtherEmptyAndUnrelatedBindings() {
+    Injector injector = Guice.createInjector(Stage.PRODUCTION, createLazySpiTestModule());
+    ProviderInstanceBinding<?> setBinding =
+        (ProviderInstanceBinding<?>) injector.getBinding(new Key<Set<String>>() {});
+    Collector collector = new Collector();
+    setBinding.acceptTargetVisitor(collector);
+    MultibinderBinding<?> spi = collector.setbinding;
+    assertNotNull(spi);
+
+    assertFalse(spi.containsElement(injector.getBinding(new Key<Set<String>>(named("other")) {})));
+    assertFalse(spi.containsElement(injector.getBinding(new Key<Set<Integer>>() {})));
+    assertFalse(
+        spi.containsElement(injector.getBinding(Key.get(Boolean.class, named("unrelated")))));
+  }
+
+  public void testLazyFactoryGet_repeatedCalls_promoteSafely() {
+    Injector injector = Guice.createInjector(Stage.PRODUCTION, createLazySpiTestModule());
+    ProviderInstanceBinding<?> setBinding =
+        (ProviderInstanceBinding<?>) injector.getBinding(new Key<Set<String>>() {});
+
+    assertEquals(ImmutableSet.of("a", "b"), setBinding.getUserSuppliedProvider().get());
+    assertEquals(ImmutableSet.of("a", "b"), setBinding.getUserSuppliedProvider().get());
   }
 
   // In the methodhandle implementation we need to ensure we don't create methods with too many

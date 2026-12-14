@@ -161,7 +161,7 @@ final class ProxyFactory<T> implements ConstructionProxyFactory<T> {
   }
 
   /** Constructs instances that participate in AOP. */
-  private static class ProxyConstructor<T> implements ConstructionProxy<T> {
+  private static class ProxyConstructor<T> extends ConstructionProxy<T> {
     final InjectionPoint injectionPoint;
     final Constructor<T> constructor;
     final BiFunction<Object, Object[], Object> enhancedConstructor;

@@ -13,6 +13,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import com.google.errorprone.annotations.Keep;
+import com.google.errorprone.annotations.concurrent.LazyInit;
 import com.google.inject.AbstractModule;
 import com.google.inject.Binder;
 import com.google.inject.Binding;
@@ -25,6 +26,7 @@ import com.google.inject.binder.LinkedBindingBuilder;
 import com.google.inject.internal.InternalProviderInstanceBindingImpl.InitializationTiming;
 import com.google.inject.multibindings.MultibinderBinding;
 import com.google.inject.multibindings.MultibindingsTargetVisitor;
+import com.google.inject.name.Named;
 import com.google.inject.spi.BindingTargetVisitor;
 import com.google.inject.spi.Dependency;
 import com.google.inject.spi.Message;
@@ -38,6 +40,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Set;
+import javax.annotation.Nullable;
 
 /**
  * The actual multibinder plays several roles:
@@ -102,19 +105,28 @@ public final class RealMultibinder<T> implements Module {
     this.bindingSelection = new BindingSelection<>(key);
   }
 
+  /**
+   * Returns the underlying selection metadata without exposing this {@link RealMultibinder} or its
+   * configuration-time {@link Binder}.
+   */
+  BindingSelection<T> getBindingSelection() {
+    return bindingSelection;
+  }
+
   @SuppressWarnings({"unchecked", "rawtypes"}) // we use raw Key to link bindings together.
   @Override
   public void configure(Binder binder) {
     checkConfiguration(!bindingSelection.isInitialized(), "Multibinder was already initialized");
 
     // Bind the setKey to the provider wrapped w/ extension support.
-    binder
-        .bind(bindingSelection.getSetKey())
-        .toProvider(new RealMultibinderProvider<>(bindingSelection));
-    binder.bind(bindingSelection.getSetOfExtendsKey()).to(bindingSelection.getSetKey());
+    Key<Set<T>> setKey = bindingSelection.getSetKey();
+    binder.bind(setKey).toProvider(new RealMultibinderProvider<>(bindingSelection));
+    binder.bind(bindingSelection.getSetOfExtendsKey()).to(setKey);
 
+    Key<Collection<Provider<T>>> collectionOfProvidersKey =
+        bindingSelection.getCollectionOfProvidersKey();
     binder
-        .bind(bindingSelection.getCollectionOfProvidersKey())
+        .bind(collectionOfProvidersKey)
         .toProvider(new RealMultibinderCollectionOfProvidersProvider<T>(bindingSelection));
 
     // The collection this exposes is internally an ImmutableList, so it's OK to massage
@@ -122,7 +134,7 @@ public final class RealMultibinder<T> implements Module {
     // jakarta Provider).
     binder
         .bind(bindingSelection.getCollectionOfJakartaProvidersKey())
-        .to((Key) bindingSelection.getCollectionOfProvidersKey());
+        .to((Key) collectionOfProvidersKey);
   }
 
   public void permitDuplicates() {
@@ -141,28 +153,6 @@ public final class RealMultibinder<T> implements Module {
     return binder.bind(getKeyForNewItem());
   }
 
-  // These methods are used by RealMapBinder
-
-  Key<Set<T>> getSetKey() {
-    return bindingSelection.getSetKey();
-  }
-
-  TypeLiteral<T> getElementTypeLiteral() {
-    return bindingSelection.getElementTypeLiteral();
-  }
-
-  String getSetName() {
-    return bindingSelection.getSetName();
-  }
-
-  boolean permitsDuplicates(Injector injector) {
-    return bindingSelection.permitsDuplicates(injector);
-  }
-
-  boolean containsElement(com.google.inject.spi.Element element) {
-    return bindingSelection.containsElement(element);
-  }
-
   /**
    * Base implement of {@link InternalProviderInstanceBindingImpl.Factory} that works based on a
    * {@link BindingSelection}, allowing provider instances for various bindings to be implemented
@@ -172,6 +162,10 @@ public final class RealMultibinder<T> implements Module {
       extends InternalProviderInstanceBindingImpl.Factory<ProvidedT> {
     final BindingSelection<ValueT> bindingSelection;
     private boolean initialized = false;
+
+    final boolean isInitialized() {
+      return initialized;
+    }
 
     BaseFactory(BindingSelection<ValueT> bindingSelection) {
       // While Multibinders only depend on bindings created in modules so we could theoretically
@@ -205,8 +199,16 @@ public final class RealMultibinder<T> implements Module {
       return super.makeProvider(injector, dependency);
     }
 
+    @Override
+    final Provider<ProvidedT> makeProviderForKey(InjectorImpl injector, Key<?> key) {
+      if (initialized) {
+        return doMakeProvider(injector, key);
+      }
+      return super.makeProviderForKey(injector, key);
+    }
+
     protected abstract Provider<ProvidedT> doMakeProvider(
-        InjectorImpl injector, Dependency<?> dependency);
+        InjectorImpl injector, Object keyOrDependency);
 
     @Override
     public boolean equals(Object obj) {
@@ -231,8 +233,63 @@ public final class RealMultibinder<T> implements Module {
     SingleParameterInjector<T>[] injectors;
     boolean permitDuplicates;
 
+    /**
+     * Lazily cached {@link ImmutableSet} when every element factory is invariant (constant or
+     * {@code @Singleton}) and provisions cleanly without circular proxies, or {@link
+     * InternalFactory#NOT_CACHEABLE} when at least one element is non-invariant.
+     */
+    @LazyInit private volatile Object cachedSet;
+
     RealMultibinderProvider(BindingSelection<T> bindingSelection) {
       super(bindingSelection);
+    }
+
+    @SuppressWarnings("ReferenceEquality") // Sentinel identity check against NOT_CACHEABLE.
+    private boolean isCacheable(int remainingHops) {
+      if (!isInitialized()) {
+        return false;
+      }
+      SingleParameterInjector<T>[] localInjectors = injectors;
+      if (localInjectors == null) {
+        return true;
+      }
+      Object cached = cachedSet;
+      if (cached == InternalFactory.NOT_CACHEABLE) {
+        return false;
+      } else if (cached != null) {
+        return true;
+      } else if (remainingHops <= 0) {
+        return false;
+      } else if (InternalFactory.areAllInvariant(localInjectors, remainingHops - 1)) {
+        return true;
+      } else {
+        if (remainingHops == InternalFactory.MAX_INVARIANT_DEPTH) {
+          cachedSet = InternalFactory.NOT_CACHEABLE;
+        }
+        return false;
+      }
+    }
+
+    @Override
+    boolean isInvariant(int remainingHops) {
+      return provisionCallback == null && isCacheable(remainingHops);
+    }
+
+    @Nullable
+    @Override
+    @SuppressWarnings({
+      "ReferenceEquality", // Sentinel identity check against NOT_CACHEABLE.
+      "unchecked", // Non-sentinel cachedSet always holds ImmutableSet<T>.
+    })
+    Set<T> peekCachedInvariantValue() {
+      if (!isInitialized() || provisionCallback != null) {
+        return null;
+      } else if (injectors == null) {
+        return ImmutableSet.of();
+      } else {
+        Object cached = cachedSet;
+        return (cached != null && cached != InternalFactory.NOT_CACHEABLE) ? (Set<T>) cached : null;
+      }
     }
 
     @Override
@@ -248,12 +305,59 @@ public final class RealMultibinder<T> implements Module {
     }
 
     @Override
+    @SuppressWarnings("ReferenceEquality") // Sentinel identity check against NOT_CACHEABLE.
     protected ImmutableSet<T> doProvision(InternalContext context, Dependency<?> dependency)
         throws InternalProvisionException {
       SingleParameterInjector<T>[] localInjectors = injectors;
       if (localInjectors == null) {
         // if localInjectors == null, then we have no bindings so return the empty set.
         return ImmutableSet.of();
+      }
+
+      Object cached = cachedSet;
+      if (cached != null && cached != InternalFactory.NOT_CACHEABLE) {
+        @SuppressWarnings("unchecked") // Non-sentinel cachedSet always holds ImmutableSet<T>.
+        ImmutableSet<T> cachedResult = (ImmutableSet<T>) cached;
+        return cachedResult;
+      }
+
+      boolean canCache = cached == null && isCacheable(InternalFactory.MAX_INVARIANT_DEPTH);
+
+      if (localInjectors.length == 1) {
+        T newValue = localInjectors[0].inject(context);
+        if (newValue == null) {
+          throw newNullEntryException(0);
+        }
+        ImmutableSet<T> set = ImmutableSet.of(newValue);
+        if (canCache
+            && InternalFactory.isPublishedInvariantValue(
+                localInjectors[0].getFactory(), newValue)) {
+          // Safe publication: ImmutableSet is immutable and published via volatile write.
+          cachedSet = set;
+        }
+        return set;
+      } else if (localInjectors.length == 2) {
+        T v0 = localInjectors[0].inject(context);
+        if (v0 == null) {
+          throw newNullEntryException(0);
+        }
+        T v1 = localInjectors[1].inject(context);
+        if (v1 == null) {
+          throw newNullEntryException(1);
+        }
+        ImmutableSet<T> set = ImmutableSet.of(v0, v1);
+        if (!permitDuplicates && set.size() < 2) {
+          @SuppressWarnings("unchecked") // Array elements are both T instances.
+          T[] values = (T[]) new Object[] {v0, v1};
+          throw newDuplicateValuesException(values);
+        }
+        if (canCache
+            && InternalFactory.isPublishedInvariantValue(localInjectors[0].getFactory(), v0)
+            && InternalFactory.isPublishedInvariantValue(localInjectors[1].getFactory(), v1)) {
+          // Safe publication: ImmutableSet is immutable and published via volatile write.
+          cachedSet = set;
+        }
+        return set;
       }
 
       // If duplicates aren't permitted, we need to capture the original values in order to show a
@@ -269,11 +373,18 @@ public final class RealMultibinder<T> implements Module {
       // as necessary.
       ImmutableSet.Builder<T> setBuilder =
           ImmutableSet.<T>builderWithExpectedSize(localInjectors.length);
+      boolean sawUncacheableValue = false;
       for (int i = 0; i < localInjectors.length; i++) {
         SingleParameterInjector<T> parameterInjector = localInjectors[i];
         T newValue = parameterInjector.inject(context);
         if (newValue == null) {
           throw newNullEntryException(i);
+        }
+        if (canCache
+            && !sawUncacheableValue
+            && !InternalFactory.isPublishedInvariantValue(
+                parameterInjector.getFactory(), newValue)) {
+          sawUncacheableValue = true;
         }
         if (!permitDuplicates) {
           values[i] = newValue;
@@ -285,6 +396,10 @@ public final class RealMultibinder<T> implements Module {
       // There are fewer items in the set than the array.  Figure out which one got dropped.
       if (!permitDuplicates && set.size() < values.length) {
         throw newDuplicateValuesException(values);
+      }
+      if (canCache && !sawUncacheableValue) {
+        // Safe publication: ImmutableSet is immutable and published via volatile write.
+        cachedSet = set;
       }
       return set;
     }
@@ -396,11 +511,14 @@ public final class RealMultibinder<T> implements Module {
     }
 
     @Override
-    protected Provider<Set<T>> doMakeProvider(InjectorImpl injector, Dependency<?> dependency) {
+    protected Provider<Set<T>> doMakeProvider(InjectorImpl injector, Object keyOrDependency) {
       if (injectors == null) {
         return InternalFactory.makeProviderFor(ImmutableSet.of(), this);
+      } else if (isInvariant(InternalFactory.MAX_INVARIANT_DEPTH)) {
+        return InternalFactory.makeInvariantCachingProvider(this, injector, keyOrDependency);
+      } else {
+        return InternalFactory.makeDefaultProvider(this, injector, keyOrDependency);
       }
-      return InternalFactory.makeDefaultProvider(this, injector, dependency);
     }
 
     private InternalProvisionException newNullEntryException(int i) {
@@ -497,8 +615,19 @@ public final class RealMultibinder<T> implements Module {
     }
 
     @Override
+    boolean isInvariant(int remainingHops) {
+      return provisionCallback == null && providers != null;
+    }
+
+    @Nullable
+    @Override
+    Collection<Provider<T>> peekCachedInvariantValue() {
+      return provisionCallback == null ? providers : null;
+    }
+
+    @Override
     protected Provider<Collection<Provider<T>>> doMakeProvider(
-        InjectorImpl injector, Dependency<?> dependency) {
+        InjectorImpl injector, Object keyOrDependency) {
       return InternalFactory.makeProviderFor(providers, this);
     }
 
@@ -508,7 +637,8 @@ public final class RealMultibinder<T> implements Module {
     }
   }
 
-  private static final class BindingSelection<T> {
+  /** Holds the binder-free selection metadata shared across multibinder providers. */
+  static final class BindingSelection<T> {
     // prior to initialization we declare just a dependency on the injector, but as soon as we are
     // initialized we swap to dependencies on the elements.
     private static final ImmutableSet<Dependency<?>> MODULE_DEPENDENCIES =
@@ -516,20 +646,12 @@ public final class RealMultibinder<T> implements Module {
     private final TypeLiteral<T> elementType;
     private final Key<Set<T>> setKey;
 
-    // these are all lazily allocated
+    // Lazily allocated since most selectors don't survive module installation.
     private String setName;
-    private Key<Collection<Provider<T>>> collectionOfProvidersKey;
-    private Key<Collection<jakarta.inject.Provider<T>>> collectionOfJakartaProvidersKey;
-    private Key<Set<? extends T>> setOfExtendsKey;
-    private Key<Boolean> permitDuplicatesKey;
 
     private boolean isInitialized;
     /* a binding for each element in the set. null until initialization, non-null afterwards */
     private ImmutableList<Binding<T>> bindings;
-
-    // Starts out as Injector and gets set up properly after initialization
-    private ImmutableSet<Dependency<?>> dependencies = MODULE_DEPENDENCIES;
-    private ImmutableSet<Dependency<?>> providerDependencies = MODULE_DEPENDENCIES;
 
     /** whether duplicates are allowed. Possibly configured by a different instance */
     private boolean permitDuplicates;
@@ -552,7 +674,6 @@ public final class RealMultibinder<T> implements Module {
       Set<Indexer.IndexedBinding> index = Sets.newHashSet();
       Indexer indexer = new Indexer(injector);
       List<Dependency<?>> dependencies = Lists.newArrayList();
-      List<Dependency<?>> providerDependencies = Lists.newArrayList();
       for (Binding<?> entry : injector.findBindingsByType(elementType)) {
         if (keyMatches(entry.getKey())) {
           @SuppressWarnings("unchecked") // protected by findBindingsByType()
@@ -569,16 +690,11 @@ public final class RealMultibinder<T> implements Module {
             // null.
             // Add a dependency on Key<T>
             dependencies.add(Dependency.get(key));
-            // and add a dependency on Key<Provider<T>>
-            providerDependencies.add(
-                Dependency.get(key.ofType(Types.providerOf(key.getTypeLiteral().getType()))));
           }
         }
       }
 
       this.bindings = ImmutableList.copyOf(bindings);
-      this.dependencies = ImmutableSet.copyOf(dependencies);
-      this.providerDependencies = ImmutableSet.copyOf(providerDependencies);
       this.permitDuplicates = permitsDuplicates(injector);
       // This is safe because all our dependencies are assignable to T and we never assign to
       // elements of this array.
@@ -603,12 +719,28 @@ public final class RealMultibinder<T> implements Module {
       return parameterinjectors;
     }
 
+    private ImmutableSet<Dependency<?>> buildDependencies(boolean asProviders) {
+      ImmutableList<Binding<T>> localBindings = bindings;
+      if (localBindings == null) {
+        return MODULE_DEPENDENCIES;
+      }
+      ImmutableSet.Builder<Dependency<?>> builder =
+          ImmutableSet.builderWithExpectedSize(localBindings.size());
+      for (Binding<T> binding : localBindings) {
+        Key<T> key = binding.getKey();
+        Key<?> depKey =
+            asProviders ? key.ofType(Types.providerOf(key.getTypeLiteral().getType())) : key;
+        builder.add(Dependency.get(depKey));
+      }
+      return builder.build();
+    }
+
     ImmutableSet<Dependency<?>> getDependencies() {
-      return dependencies;
+      return buildDependencies(/* asProviders= */ false);
     }
 
     ImmutableSet<Dependency<?>> getProviderDependencies() {
-      return providerDependencies;
+      return buildDependencies(/* asProviders= */ true);
     }
 
     String getSetName() {
@@ -620,38 +752,19 @@ public final class RealMultibinder<T> implements Module {
     }
 
     Key<Boolean> getPermitDuplicatesKey() {
-      Key<Boolean> local = permitDuplicatesKey;
-      if (local == null) {
-        local =
-            permitDuplicatesKey = Key.get(Boolean.class, named(toString() + " permits duplicates"));
-      }
-      return local;
+      return Key.get(Boolean.class, named(toString() + " permits duplicates"));
     }
 
     Key<Collection<Provider<T>>> getCollectionOfProvidersKey() {
-      Key<Collection<Provider<T>>> local = collectionOfProvidersKey;
-      if (local == null) {
-        local = collectionOfProvidersKey = setKey.ofType(collectionOfProvidersOf(elementType));
-      }
-      return local;
+      return setKey.ofType(collectionOfProvidersOf(elementType));
     }
 
     Key<Collection<jakarta.inject.Provider<T>>> getCollectionOfJakartaProvidersKey() {
-      Key<Collection<jakarta.inject.Provider<T>>> local = collectionOfJakartaProvidersKey;
-      if (local == null) {
-        local =
-            collectionOfJakartaProvidersKey =
-                setKey.ofType(collectionOfJakartaProvidersOf(elementType));
-      }
-      return local;
+      return setKey.ofType(collectionOfJakartaProvidersOf(elementType));
     }
 
     Key<Set<? extends T>> getSetOfExtendsKey() {
-      Key<Set<? extends T>> local = setOfExtendsKey;
-      if (local == null) {
-        local = setOfExtendsKey = setKey.ofType(setOfExtendsOf(elementType));
-      }
-      return local;
+      return setKey.ofType(setOfExtendsOf(elementType));
     }
 
     boolean isInitialized() {
@@ -687,14 +800,25 @@ public final class RealMultibinder<T> implements Module {
     }
 
     boolean containsElement(com.google.inject.spi.Element element) {
-      if (element instanceof Binding) {
-        Binding<?> binding = (Binding<?>) element;
-        return keyMatches(binding.getKey())
-            || binding.getKey().equals(getPermitDuplicatesKey())
-            || binding.getKey().equals(setKey)
-            || binding.getKey().equals(collectionOfProvidersKey)
-            || binding.getKey().equals(collectionOfJakartaProvidersKey)
-            || binding.getKey().equals(setOfExtendsKey);
+      if (!(element instanceof Binding)) {
+        return false;
+      }
+      Key<?> key = ((Binding<?>) element).getKey();
+      if (keyMatches(key)) {
+        return true;
+      }
+      // Guard auxiliary-key construction by raw type and annotation type so misses during
+      // MapBinder initialization or SPI element scans allocate zero Keys.
+      Class<?> rawType = key.getTypeLiteral().getRawType();
+      if (rawType == Set.class) {
+        return key.getAnnotationType() == setKey.getAnnotationType()
+            && (key.equals(setKey) || key.equals(getSetOfExtendsKey()));
+      } else if (rawType == Collection.class) {
+        return key.getAnnotationType() == setKey.getAnnotationType()
+            && (key.equals(getCollectionOfProvidersKey())
+                || key.equals(getCollectionOfJakartaProvidersKey()));
+      } else if (rawType == Boolean.class) {
+        return key.getAnnotation() instanceof Named && key.equals(getPermitDuplicatesKey());
       } else {
         return false;
       }

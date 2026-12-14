@@ -291,8 +291,14 @@ final class ConstructorBindingImpl<T> extends BindingImpl<T>
     }
 
     @Override
-    @SuppressWarnings("unchecked")
     public T get(InternalContext context, Dependency<?> dependency, boolean linked)
+        throws InternalProvisionException {
+      return get(context, dependency, linked, /* singleUse= */ false);
+    }
+
+    @SuppressWarnings("unchecked") // See comment on construct() return value below.
+    private T get(
+        InternalContext context, Dependency<?> dependency, boolean linked, boolean singleUse)
         throws InternalProvisionException {
       ConstructorInjector<T> localInjector = constructorInjector;
       if (localInjector == null) {
@@ -305,7 +311,13 @@ final class ConstructorBindingImpl<T> extends BindingImpl<T>
 
       // This may not actually be safe because it could return a super type of T (if that's all the
       // client needs), but it should be OK in practice thanks to the wonders of erasure.
-      return (T) localInjector.construct(context, dependency, provisionCallback);
+      return (T) localInjector.construct(context, dependency, provisionCallback, singleUse);
+    }
+
+    @Override
+    T getSingleUse(InternalContext context, Dependency<?> dependency, boolean linked)
+        throws InternalProvisionException {
+      return get(context, dependency, linked, /* singleUse= */ true);
     }
 
     @Override

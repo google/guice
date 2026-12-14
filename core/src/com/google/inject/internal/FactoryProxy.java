@@ -18,8 +18,10 @@ package com.google.inject.internal;
 
 import com.google.common.base.MoreObjects;
 import com.google.inject.Key;
+import com.google.inject.Provider;
 import com.google.inject.internal.InjectorImpl.JitLimitation;
 import com.google.inject.spi.Dependency;
+import javax.annotation.Nullable;
 
 /**
  * A placeholder which enables us to swap in the real factory once the injector is created. Used for
@@ -52,6 +54,27 @@ final class FactoryProxy<T> extends InternalFactory<T> implements CreationListen
     }
   }
 
+  @Nullable
+  @Override
+  InternalFactory<? extends T> getDelegatedTarget() {
+    return targetFactory;
+  }
+
+  @Override
+  Object getDelegatedHopSource() {
+    return targetKey;
+  }
+
+  @Override
+  Provider<T> makeProvider(InjectorImpl injector, Dependency<?> dependency) {
+    return makeDelegatingProvider(this, injector, dependency);
+  }
+
+  @Override
+  Provider<T> makeProviderForKey(InjectorImpl injector, Key<?> key) {
+    return makeDelegatingProvider(this, injector, key);
+  }
+
   @Override
   public T get(InternalContext context, Dependency<?> dependency, boolean linked)
       throws InternalProvisionException {
@@ -59,6 +82,30 @@ final class FactoryProxy<T> extends InternalFactory<T> implements CreationListen
       return targetFactory.get(context, dependency, /* linked= */ true);
     } catch (InternalProvisionException ipe) {
       throw ipe.addSource(targetKey);
+    }
+  }
+
+  @Override
+  T getSingleUse(InternalContext context, Dependency<?> dependency, boolean linked)
+      throws InternalProvisionException {
+    try {
+      return targetFactory.getSingleUse(context, dependency, /* linked= */ true);
+    } catch (InternalProvisionException ipe) {
+      throw ipe.addSource(targetKey);
+    }
+  }
+
+  @Override
+  @Nullable
+  Object getConstantValueIfAvailable(int remainingHops) {
+    if (remainingHops <= 0) {
+      return NOT_CONSTANT;
+    }
+    InternalFactory<? extends T> target = targetFactory;
+    if (target == null) {
+      return null;
+    } else {
+      return target.getConstantValueIfAvailable(remainingHops - 1);
     }
   }
 

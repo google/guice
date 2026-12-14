@@ -18,7 +18,9 @@ package com.google.inject.internal;
 
 import static com.google.common.base.Preconditions.checkNotNull;
 
+import com.google.inject.Key;
 import com.google.inject.spi.Dependency;
+import com.google.inject.spi.ProviderLookup;
 import javax.annotation.Nullable;
 import jakarta.inject.Provider;
 
@@ -42,6 +44,67 @@ final class ConstantProviderInternalFactory<T> extends ProviderInternalFactory<T
   public T get(InternalContext context, Dependency<?> dependency, boolean linked)
       throws InternalProvisionException {
     return circularGet(provider, context, dependency, provisionCallback);
+  }
+
+  /**
+   * Unwraps an initialized {@link ProviderLookup} delegate when method handles are disabled, no
+   * provision listeners are registered, and the delegate already holds a non-null constant or
+   * cached singleton value assignable to {@link #providedRawType}.
+   */
+  @Nullable
+  private T peekUnwrappedLookupConstant() {
+    if (provisionCallback != null || InternalFlags.getUseMethodHandlesOption()) {
+      return null;
+    }
+    com.google.inject.Provider<?> unwrapped =
+        ProviderLookup.getInitializedLookupDelegate(GuiceInternal.GUICE_INTERNAL, provider);
+    Object val;
+    if (unwrapped instanceof InstanceProvider) {
+      val = unwrapped.get();
+    } else if (unwrapped instanceof InternalFactory.CachedSingletonProvider) {
+      val = ((InternalFactory.CachedSingletonProvider) unwrapped).peekCachedNonNullValue();
+    } else {
+      return null;
+    }
+    if (val != null && providedRawType.isInstance(val)) {
+      @SuppressWarnings("unchecked") // validated via providedRawType.isInstance(val)
+      T typed = (T) val;
+      return typed;
+    } else {
+      return null;
+    }
+  }
+
+  @Override
+  boolean isInvariant(int remainingHops) {
+    return peekUnwrappedLookupConstant() != null;
+  }
+
+  @Nullable
+  @Override
+  T peekCachedInvariantValue() {
+    return peekUnwrappedLookupConstant();
+  }
+
+  @Override
+  com.google.inject.Provider<T> makeProviderForKey(InjectorImpl injector, Key<?> key) {
+    T val = peekUnwrappedLookupConstant();
+    if (val != null) {
+      return InternalFactory.makeProviderFor(val, this);
+    } else {
+      return super.makeProviderForKey(injector, key);
+    }
+  }
+
+  @Override
+  public com.google.inject.Provider<T> makeProvider(
+      InjectorImpl injector, Dependency<?> dependency) {
+    T val = peekUnwrappedLookupConstant();
+    if (val != null) {
+      return InternalFactory.makeProviderFor(val, this);
+    } else {
+      return super.makeProvider(injector, dependency);
+    }
   }
 
   @Override

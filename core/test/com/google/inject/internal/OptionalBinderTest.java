@@ -44,18 +44,23 @@ import com.google.inject.Module;
 import com.google.inject.Provider;
 import com.google.inject.Provides;
 import com.google.inject.Scopes;
+import com.google.inject.Stage;
 import com.google.inject.TypeLiteral;
 import com.google.inject.internal.SpiUtils.VisitType;
 import com.google.inject.multibindings.Multibinder;
 import com.google.inject.multibindings.OptionalBinder;
+import com.google.inject.multibindings.OptionalBinderBinding;
 import com.google.inject.name.Named;
 import com.google.inject.name.Names;
 import com.google.inject.spi.Dependency;
+import com.google.inject.spi.Element;
 import com.google.inject.spi.Elements;
 import com.google.inject.spi.HasDependencies;
 import com.google.inject.spi.InstanceBinding;
+import com.google.inject.spi.ProviderInstanceBinding;
 import com.google.inject.util.Modules;
 import com.google.inject.util.Providers;
+import com.google.inject.util.Types;
 import java.lang.annotation.Annotation;
 import java.lang.annotation.ElementType;
 import java.lang.annotation.Retention;
@@ -1260,6 +1265,146 @@ public class OptionalBinderTest extends TestCase {
                 })
             .getInstance(new Key<Optional<Provider<Set<String>>>>() {});
     assertThat(e.get()).isInstanceOf(InternalFactory.InstanceProvider.class);
+  }
+
+  private static Module createLazySpiTestModule() {
+    return new AbstractModule() {
+      @Override
+      protected void configure() {
+        OptionalBinder.newOptionalBinder(binder(), Double.class); // absent
+        OptionalBinder<String> explicit = OptionalBinder.newOptionalBinder(binder(), String.class);
+        explicit.setDefault().toInstance("def");
+        explicit.setBinding().toInstance("act");
+
+        // Fallback to plain user binding (actualBinding lacks @Actual).
+        OptionalBinder.newOptionalBinder(binder(), MyClass.class);
+        bind(MyClass.class).toInstance(new MyClass());
+      }
+    };
+  }
+
+  public void testLazyDependencies_preInitElements_dependOnInjector() {
+    Dependency<?> injectorDep = Dependency.get(Key.get(Injector.class));
+    ImmutableSet<Key<?>> targetPreInitKeys =
+        ImmutableSet.of(
+            new Key<Optional<Double>>() {},
+            new Key<Optional<Provider<Double>>>() {},
+            new Key<Optional<String>>() {},
+            new Key<java.util.Optional<String>>() {},
+            new Key<Optional<Provider<String>>>() {},
+            new Key<java.util.Optional<Provider<String>>>() {},
+            Key.get(String.class),
+            new Key<Optional<MyClass>>() {},
+            new Key<Optional<Provider<MyClass>>>() {});
+    Set<Key<?>> seenPreInitKeys = Sets.newHashSet();
+
+    for (Element element : Elements.getElements(createLazySpiTestModule())) {
+      if (element instanceof ProviderInstanceBinding) {
+        ProviderInstanceBinding<?> pib = (ProviderInstanceBinding<?>) element;
+        if (targetPreInitKeys.contains(pib.getKey())) {
+          assertThat(pib.getDependencies()).containsExactly(injectorDep);
+          seenPreInitKeys.add(pib.getKey());
+        }
+      }
+    }
+
+    assertThat(seenPreInitKeys).containsExactlyElementsIn(targetPreInitKeys);
+  }
+
+  public void testLazyDependencies_postInitAbsent_areEmpty() {
+    Injector injector = Guice.createInjector(Stage.PRODUCTION, createLazySpiTestModule());
+
+    assertThat(
+            ((HasDependencies) injector.getBinding(new Key<Optional<Double>>() {}))
+                .getDependencies())
+        .isEmpty();
+    assertThat(
+            ((HasDependencies) injector.getBinding(new Key<Optional<Provider<Double>>>() {}))
+                .getDependencies())
+        .isEmpty();
+  }
+
+  public void testLazyDependencies_postInitExplicit_returnActualDependencies() {
+    Injector injector = Guice.createInjector(Stage.PRODUCTION, createLazySpiTestModule());
+    ProviderInstanceBinding<?> explicitBinding =
+        (ProviderInstanceBinding<?>) injector.getBinding(new Key<Optional<String>>() {});
+    Collector explicitCollector = new Collector();
+    explicitBinding.acceptTargetVisitor(explicitCollector);
+    OptionalBinderBinding<?> explicitSpi = explicitCollector.optionalbinding;
+    assertNotNull(explicitSpi);
+    Key<?> actualStringKey = explicitSpi.getActualBinding().getKey();
+    Dependency<?> expectedActualDep = Dependency.get(actualStringKey);
+    Dependency<?> expectedActualProvDep =
+        Dependency.get(actualStringKey.ofType(Types.providerOf(String.class)));
+
+    assertThat(explicitBinding.getDependencies()).containsExactly(expectedActualDep);
+    assertThat(
+            ((HasDependencies) injector.getBinding(new Key<java.util.Optional<String>>() {}))
+                .getDependencies())
+        .containsExactly(expectedActualDep);
+    assertThat(((HasDependencies) injector.getBinding(String.class)).getDependencies())
+        .containsExactly(expectedActualDep);
+    assertThat(
+            ((HasDependencies) injector.getBinding(new Key<Optional<Provider<String>>>() {}))
+                .getDependencies())
+        .containsExactly(expectedActualProvDep);
+    assertThat(
+            ((HasDependencies)
+                    injector.getBinding(new Key<java.util.Optional<Provider<String>>>() {}))
+                .getDependencies())
+        .containsExactly(expectedActualProvDep);
+  }
+
+  public void testContainsElement_explicitOptionalBinder_matchesOwnedAndRejectsUnrelated() {
+    Injector injector = Guice.createInjector(Stage.PRODUCTION, createLazySpiTestModule());
+    ProviderInstanceBinding<?> explicitBinding =
+        (ProviderInstanceBinding<?>) injector.getBinding(new Key<Optional<String>>() {});
+    Collector explicitCollector = new Collector();
+    explicitBinding.acceptTargetVisitor(explicitCollector);
+    OptionalBinderBinding<?> explicitSpi = explicitCollector.optionalbinding;
+    assertNotNull(explicitSpi);
+
+    assertTrue(explicitSpi.containsElement(explicitSpi.getActualBinding()));
+    assertTrue(explicitSpi.containsElement(explicitSpi.getDefaultBinding()));
+    for (Key<?> altKey : explicitSpi.getAlternateKeys()) {
+      assertTrue(explicitSpi.containsElement(injector.getBinding(altKey)));
+    }
+    assertFalse(explicitSpi.containsElement(injector.getBinding(MyClass.class)));
+  }
+
+  public void testLazyDependencies_userBindingFallback_pointToUserKey() {
+    Injector injector = Guice.createInjector(Stage.PRODUCTION, createLazySpiTestModule());
+    ProviderInstanceBinding<?> fallbackBinding =
+        (ProviderInstanceBinding<?>) injector.getBinding(new Key<Optional<MyClass>>() {});
+
+    assertThat(fallbackBinding.getDependencies())
+        .containsExactly(Dependency.get(Key.get(MyClass.class)));
+    assertThat(
+            ((HasDependencies) injector.getBinding(new Key<Optional<Provider<MyClass>>>() {}))
+                .getDependencies())
+        .containsExactly(Dependency.get(new Key<Provider<MyClass>>() {}));
+  }
+
+  public void testContainsElement_userBindingFallback_doesNotMatchPlainUserBinding() {
+    Injector injector = Guice.createInjector(Stage.PRODUCTION, createLazySpiTestModule());
+    ProviderInstanceBinding<?> fallbackBinding =
+        (ProviderInstanceBinding<?>) injector.getBinding(new Key<Optional<MyClass>>() {});
+    Collector fallbackCollector = new Collector();
+    fallbackBinding.acceptTargetVisitor(fallbackCollector);
+    OptionalBinderBinding<?> fallbackSpi = fallbackCollector.optionalbinding;
+    assertNotNull(fallbackSpi);
+
+    assertFalse(fallbackSpi.containsElement(injector.getBinding(MyClass.class)));
+    assertTrue(fallbackSpi.containsElement(fallbackBinding));
+  }
+
+  public void testLazyFactoryGet_repeatedCalls_promoteSafely() {
+    Injector injector = Guice.createInjector(Stage.PRODUCTION, createLazySpiTestModule());
+    ProviderInstanceBinding<?> explicitBinding =
+        (ProviderInstanceBinding<?>) injector.getBinding(new Key<Optional<String>>() {});
+
+    assertEquals(Optional.of("act"), explicitBinding.getUserSuppliedProvider().get());
+    assertEquals(Optional.of("act"), explicitBinding.getUserSuppliedProvider().get());
   }
 
   /**

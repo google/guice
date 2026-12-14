@@ -16,8 +16,11 @@
 
 package com.google.inject.internal;
 
+import com.google.errorprone.annotations.concurrent.LazyInit;
+import com.google.inject.Key;
 import com.google.inject.Provider;
 import com.google.inject.spi.Dependency;
+import javax.annotation.Nullable;
 
 /**
  * A provider that wraps an internal factory in order to pass to Scope instances.
@@ -47,21 +50,94 @@ public class ProviderToInternalFactoryAdapter<T> implements Provider<T> {
     return new ProviderToInternalFactoryAdapter<>(injector, internalFactory);
   }
 
+  /**
+   * Creates an unscoped adapter for a non-singleton custom scope. When method handles are disabled,
+   * returns a {@link KeyedProviderToInternalFactoryAdapter} so direct zero-context scope providers
+   * can resolve a fallback {@link Dependency} lazily on cache misses.
+   */
+  static <T> ProviderToInternalFactoryAdapter<T> createForCustomScope(
+      InjectorImpl injector, InternalFactory<? extends T> internalFactory, Key<T> key) {
+    if (InternalFlags.getUseMethodHandlesOption()) {
+      return InternalMethodHandles.makeScopedProvider(internalFactory, injector);
+    }
+
+    return new KeyedProviderToInternalFactoryAdapter<>(injector, internalFactory, key);
+  }
+
   protected ProviderToInternalFactoryAdapter(
       InjectorImpl injector, InternalFactory<? extends T> internalFactory) {
     this.injector = injector;
     this.internalFactory = internalFactory;
   }
 
+  /**
+   * Resolves the {@link Dependency} for this unscoped creation given the previous context
+   * dependency and its owning adapter.
+   */
+  Dependency<?> resolveDependency(Dependency<?> prevDep, @Nullable Object prevOwner) {
+    return prevDep;
+  }
+
   @Override
   public T get() {
     InternalContext context = injector.enterContext();
+    Dependency<?> prevDep = context.getDependency();
+    Object prevOwner = context.getDependencyOwner();
+    Dependency<?> dep = resolveDependency(prevDep, prevOwner);
+    // Clear the outer dependency while executing the unscoped factory so nested custom-scope
+    // direct providers never mistake an enclosing scope's dependency for their own.
+    if (prevDep != null || prevOwner != null) {
+      context.setDependency(null, null);
+    }
     try {
-      return doGet(context, context.getDependency());
+      return doGet(context, dep);
     } catch (InternalProvisionException e) {
       throw e.toProvisionException();
     } finally {
+      if (prevDep != null || prevOwner != null) {
+        context.setDependency(prevDep, prevOwner);
+      }
       context.close();
+    }
+  }
+
+  /**
+   * Non-singleton custom-scope adapter that remembers its bound {@link Key} (lazily materialized
+   * into {@link Dependency#get}) so direct zero-context scope providers can enter {@link
+   * InternalContext} lazily on cache misses without leaking stale outer dependencies across nested
+   * scopes.
+   */
+  static final class KeyedProviderToInternalFactoryAdapter<T>
+      extends ProviderToInternalFactoryAdapter<T> {
+    // Stores Key<T> initially and lazily promotes to Dependency<T> on the first fallback miss.
+    // Using a single field keeps object size at 24 B under standard compressed OOPs. Benign races
+    // publish an equal immutable Dependency whose fields are final (JLS 17.5 safe publication).
+    @LazyInit private Object keyOrDependency;
+
+    KeyedProviderToInternalFactoryAdapter(
+        InjectorImpl injector, InternalFactory<? extends T> internalFactory, Key<T> key) {
+      super(injector, internalFactory);
+      this.keyOrDependency = key;
+    }
+
+    Key<?> getKey() {
+      Object kod = this.keyOrDependency;
+      return kod instanceof Dependency ? ((Dependency<?>) kod).getKey() : (Key<?>) kod;
+    }
+
+    @Override
+    Dependency<?> resolveDependency(Dependency<?> prevDep, @Nullable Object prevOwner) {
+      if (prevOwner == this && prevDep != null) {
+        return prevDep;
+      }
+      Object kod = this.keyOrDependency;
+      if (kod instanceof Dependency) {
+        return (Dependency<?>) kod;
+      } else {
+        Dependency<?> dep = Dependency.get((Key<?>) kod);
+        this.keyOrDependency = dep;
+        return dep;
+      }
     }
   }
 

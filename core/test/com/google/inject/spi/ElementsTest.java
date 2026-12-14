@@ -21,17 +21,23 @@ import static com.google.common.truth.Truth.assertThat;
 import static com.google.inject.Asserts.assertContains;
 import static com.google.inject.Asserts.getDeclaringSourcePart;
 import static java.lang.annotation.RetentionPolicy.RUNTIME;
+import static org.junit.Assert.assertThrows;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.inject.AbstractModule;
+import com.google.inject.Asserts;
+import com.google.inject.Binder;
 import com.google.inject.Binding;
 import com.google.inject.BindingAnnotation;
+import com.google.inject.Guice;
 import com.google.inject.Inject;
+import com.google.inject.Injector;
 import com.google.inject.Key;
 import com.google.inject.MembersInjector;
 import com.google.inject.Module;
 import com.google.inject.PrivateBinder;
+import com.google.inject.PrivateModule;
 import com.google.inject.Provider;
 import com.google.inject.Scope;
 import com.google.inject.Scopes;
@@ -51,6 +57,8 @@ import java.lang.annotation.Annotation;
 import java.lang.annotation.ElementType;
 import java.lang.annotation.Retention;
 import java.lang.annotation.Target;
+import java.lang.ref.Reference;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
@@ -1392,6 +1400,312 @@ public class ElementsTest extends TestCase {
     List<Module> installedModules = Elements.getInstalledModules(Stage.DEVELOPMENT, m);
     assertThat(installedModules).hasSize(1);
     assertThat(installedModules.get(0)).isInstanceOf(TestModule.class);
+  }
+
+  public void testLeakedBinderDoesNotRetainRootModuleOrBinding() {
+    LeakedBinderSnapshot snapshot = createElementsWithLeakedBinders();
+    try {
+      Asserts.awaitClear(snapshot.rootModuleRef);
+      Asserts.awaitClear(snapshot.rootBindingRef);
+    } finally {
+      Reference.reachabilityFence(snapshot.leakedBinders);
+    }
+  }
+
+  public void testLeakedBinderDoesNotRetainPrivateModule() {
+    LeakedBinderSnapshot snapshot = createElementsWithLeakedBinders();
+    try {
+      Asserts.awaitClear(snapshot.privateModuleRef);
+    } finally {
+      Reference.reachabilityFence(snapshot.leakedBinders);
+      Reference.reachabilityFence(snapshot.privateElements);
+    }
+  }
+
+  public void testLeakedScannerPrivateBinderDoesNotRetainScannerOrChildModule() {
+    LeakedBinderSnapshot snapshot = createElementsWithLeakedBinders();
+    try {
+      Asserts.awaitClear(snapshot.scannerPrivateModuleRef);
+      Asserts.awaitClear(snapshot.scannerRef);
+      Asserts.awaitClear(snapshot.scannerPrivateBindingRef);
+    } finally {
+      Reference.reachabilityFence(snapshot.leakedBinders);
+    }
+  }
+
+  public void testPrivateElementsFreezeExposedKeysAndElementsAfterRelease() {
+    LeakedBinderSnapshot snapshot = createElementsWithLeakedBinders();
+    // Private children's elements are frozen into PrivateElementsImpl before child.elements is
+    // cleared, so PrivateElements stays usable even while binders are retained.
+    assertThat(snapshot.privateElements.getExposedKeys())
+        .containsExactly(Key.get(PrivateBindingValue.class));
+    assertThat(snapshot.privateElements.getElements()).isNotEmpty();
+  }
+
+  public void testInjectorExposedBindingRetainsPrivateElements() {
+    Injector injector = Guice.createInjector(new SimplePrivateModule());
+    assertThat(injector.getInstance(PrivateBindingValue.class).value).isEqualTo("private-val");
+    ExposedBinding<?> exposed =
+        (ExposedBinding<?>) injector.getBinding(Key.get(PrivateBindingValue.class));
+    assertThat(exposed.getPrivateElements().getElements()).isNotEmpty();
+  }
+
+  public void testPrivateElementsDoNotRetainChildBinderBeforeGetExposedKeys() {
+    PrivateElementsRetentionSnapshot retention = createPrivateElementsWithWeakChildBinder();
+    try {
+      // Even when a caller retains PrivateElements without calling getExposedKeys(), freezing in
+      // releaseInternalState() ensures ExposureBuilder no longer pins the child RecordingBinder.
+      Asserts.awaitClear(retention.childBinderRef);
+      assertThat(retention.privateElements.getExposedKeys())
+          .containsExactly(Key.get(PrivateBindingValue.class));
+    } finally {
+      Reference.reachabilityFence(retention.privateElements);
+    }
+  }
+
+  public void testMutatingRetainedBinderAfterGetElementsThrowsNullPointerException() {
+    Binder[] retained = new Binder[1];
+    List<Element> unusedElements =
+        Elements.getElements(
+            new Module() {
+              @Override
+              public void configure(Binder binder) {
+                retained[0] = binder;
+              }
+            });
+    Binder retainedBinder = retained[0];
+    assertThrows(NullPointerException.class, () -> retainedBinder.bind(RootBindingValue.class));
+  }
+
+  public void testMutatingRetainedSkipSourcesBinderAfterGetElementsDoesNotThrow() {
+    Binder[] retained = new Binder[1];
+    List<Element> unusedElements =
+        Elements.getElements(
+            new Module() {
+              @Override
+              public void configure(Binder binder) {
+                retained[0] = binder.skipSources(ElementsTest.class);
+              }
+            });
+    retained[0].bind(RootBindingValue.class).toInstance(new RootBindingValue());
+  }
+
+  private static LeakedBinderSnapshot createElementsWithLeakedBinders() {
+    List<Binder> leakedBinders = new ArrayList<>();
+    Module scannerPrivateModule = new ScannerInstalledPrivateModule(leakedBinders);
+    ModuleAnnotatedMethodScanner scanner = new PrivateInstallingScanner(scannerPrivateModule);
+    Module privateModule = new LeakingPrivateModule(leakedBinders);
+    Module rootModule = new LeakingRootModule(leakedBinders, scanner, privateModule);
+
+    List<Element> elements = Elements.getElements(rootModule);
+    Binding<?> rootBinding = null;
+    PrivateElements privateElements = null;
+    Binding<?> scannerPrivateBinding = null;
+    for (Element element : elements) {
+      if (element instanceof Binding
+          && ((Binding<?>) element).getKey().equals(Key.get(RootBindingValue.class))) {
+        rootBinding = (Binding<?>) element;
+      } else if (element instanceof PrivateElements) {
+        PrivateElements candidate = (PrivateElements) element;
+        if (candidate.getExposedKeys().contains(Key.get(PrivateBindingValue.class))) {
+          privateElements = candidate;
+        } else {
+          for (Element childElement : candidate.getElements()) {
+            if (childElement instanceof Binding
+                && ((Binding<?>) childElement)
+                    .getKey()
+                    .equals(Key.get(ScannerPrivateValue.class))) {
+              scannerPrivateBinding = (Binding<?>) childElement;
+            }
+          }
+        }
+      }
+    }
+    assertNotNull(rootBinding);
+    assertNotNull(privateElements);
+    assertNotNull(scannerPrivateBinding);
+
+    return new LeakedBinderSnapshot(
+        leakedBinders,
+        privateElements,
+        new WeakReference<>(rootModule),
+        new WeakReference<>(privateModule),
+        new WeakReference<>(scannerPrivateModule),
+        new WeakReference<>(scanner),
+        new WeakReference<>(rootBinding),
+        new WeakReference<>(scannerPrivateBinding));
+  }
+
+  private static PrivateElementsRetentionSnapshot createPrivateElementsWithWeakChildBinder() {
+    List<WeakReference<Binder>> childBinderRefs = new ArrayList<>();
+    List<Element> elements =
+        Elements.getElements(
+            new PrivateModule() {
+              @Override
+              protected void configure() {
+                childBinderRefs.add(new WeakReference<>(binder()));
+                bind(PrivateBindingValue.class).toInstance(new PrivateBindingValue("exposed"));
+                expose(PrivateBindingValue.class);
+              }
+            });
+    PrivateElements privateElements = null;
+    for (Element element : elements) {
+      if (element instanceof PrivateElements) {
+        privateElements = (PrivateElements) element;
+        break;
+      }
+    }
+    assertNotNull(privateElements);
+    assertThat(childBinderRefs).hasSize(1);
+    return new PrivateElementsRetentionSnapshot(privateElements, childBinderRefs.get(0));
+  }
+
+  @Retention(RUNTIME)
+  private @interface CustomScanAnnotation {}
+
+  private static final class RootBindingValue {}
+
+  private static final class PrivateBindingValue {
+    final String value;
+
+    PrivateBindingValue(String value) {
+      this.value = value;
+    }
+  }
+
+  private static final class ScannerPrivateValue {}
+
+  private static final class ScannerTriggerValue {}
+
+  private static final class PrivateElementsRetentionSnapshot {
+    final PrivateElements privateElements;
+    final WeakReference<Binder> childBinderRef;
+
+    PrivateElementsRetentionSnapshot(
+        PrivateElements privateElements, WeakReference<Binder> childBinderRef) {
+      this.privateElements = privateElements;
+      this.childBinderRef = childBinderRef;
+    }
+  }
+
+  private static final class LeakedBinderSnapshot {
+    final List<Binder> leakedBinders;
+    final PrivateElements privateElements;
+    final WeakReference<Module> rootModuleRef;
+    final WeakReference<Module> privateModuleRef;
+    final WeakReference<Module> scannerPrivateModuleRef;
+    final WeakReference<ModuleAnnotatedMethodScanner> scannerRef;
+    final WeakReference<Binding<?>> rootBindingRef;
+    final WeakReference<Binding<?>> scannerPrivateBindingRef;
+
+    LeakedBinderSnapshot(
+        List<Binder> leakedBinders,
+        PrivateElements privateElements,
+        WeakReference<Module> rootModuleRef,
+        WeakReference<Module> privateModuleRef,
+        WeakReference<Module> scannerPrivateModuleRef,
+        WeakReference<ModuleAnnotatedMethodScanner> scannerRef,
+        WeakReference<Binding<?>> rootBindingRef,
+        WeakReference<Binding<?>> scannerPrivateBindingRef) {
+      this.leakedBinders = leakedBinders;
+      this.privateElements = privateElements;
+      this.rootModuleRef = rootModuleRef;
+      this.privateModuleRef = privateModuleRef;
+      this.scannerPrivateModuleRef = scannerPrivateModuleRef;
+      this.scannerRef = scannerRef;
+      this.rootBindingRef = rootBindingRef;
+      this.scannerPrivateBindingRef = scannerPrivateBindingRef;
+    }
+  }
+
+  private static final class PrivateInstallingScanner extends ModuleAnnotatedMethodScanner {
+    private final Module privateModule;
+
+    PrivateInstallingScanner(Module privateModule) {
+      this.privateModule = privateModule;
+    }
+
+    @Override
+    public ImmutableSet<Class<? extends Annotation>> annotationClasses() {
+      return ImmutableSet.of(CustomScanAnnotation.class);
+    }
+
+    @SuppressWarnings("CanIgnoreReturnValueSuggester") // overrides ModuleAnnotatedMethodScanner
+    @Override
+    public <T> Key<T> prepareMethod(
+        Binder binder, Annotation annotation, Key<T> key, InjectionPoint injectionPoint) {
+      binder.install(privateModule);
+      return key;
+    }
+  }
+
+  private static final class ScannerInstalledPrivateModule extends PrivateModule {
+    private final List<Binder> leakedBinders;
+
+    ScannerInstalledPrivateModule(List<Binder> leakedBinders) {
+      this.leakedBinders = leakedBinders;
+    }
+
+    @Override
+    protected void configure() {
+      leakedBinders.add(binder());
+      leakedBinders.add(binder().withSource("scanner-private-source"));
+      bind(ScannerPrivateValue.class).toInstance(new ScannerPrivateValue());
+      expose(ScannerPrivateValue.class);
+    }
+  }
+
+  private static final class SimplePrivateModule extends PrivateModule {
+    @Override
+    protected void configure() {
+      bind(PrivateBindingValue.class).toInstance(new PrivateBindingValue("private-val"));
+      expose(PrivateBindingValue.class);
+    }
+  }
+
+  private static final class LeakingPrivateModule extends PrivateModule {
+    private final List<Binder> leakedBinders;
+
+    LeakingPrivateModule(List<Binder> leakedBinders) {
+      this.leakedBinders = leakedBinders;
+    }
+
+    @Override
+    protected void configure() {
+      leakedBinders.add(binder());
+      leakedBinders.add(binder().skipSources(LeakingPrivateModule.class));
+      bind(PrivateBindingValue.class).toInstance(new PrivateBindingValue("private-val"));
+      expose(PrivateBindingValue.class);
+    }
+  }
+
+  private static final class LeakingRootModule extends AbstractModule {
+    private final List<Binder> leakedBinders;
+    private final ModuleAnnotatedMethodScanner scanner;
+    private final Module privateModule;
+
+    LeakingRootModule(
+        List<Binder> leakedBinders, ModuleAnnotatedMethodScanner scanner, Module privateModule) {
+      this.leakedBinders = leakedBinders;
+      this.scanner = scanner;
+      this.privateModule = privateModule;
+    }
+
+    @Override
+    protected void configure() {
+      leakedBinders.add(binder());
+      leakedBinders.add(binder().skipSources(LeakingRootModule.class));
+      leakedBinders.add(binder().withSource("custom-source"));
+      binder().scanModulesForAnnotatedMethods(scanner);
+      bind(RootBindingValue.class).toInstance(new RootBindingValue());
+      install(privateModule);
+    }
+
+    @SuppressWarnings("unused") // invoked reflectively by PrivateInstallingScanner
+    @CustomScanAnnotation
+    ScannerTriggerValue scannedTrigger() {
+      return new ScannerTriggerValue();
+    }
   }
 
   /** Ensures the module performs the commands consistent with {@code visitors}. */

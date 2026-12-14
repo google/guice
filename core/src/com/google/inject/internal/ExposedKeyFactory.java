@@ -17,8 +17,10 @@
 package com.google.inject.internal;
 
 import com.google.inject.Key;
+import com.google.inject.Provider;
 import com.google.inject.spi.Dependency;
 import com.google.inject.spi.PrivateElements;
+import javax.annotation.Nullable;
 
 /**
  * This factory exists in a parent injector. When invoked, it retrieves its value from a child
@@ -54,6 +56,27 @@ final class ExposedKeyFactory<T> extends InternalFactory<T> implements CreationL
     this.delegate = delegate;
   }
 
+  @Nullable
+  @Override
+  InternalFactory<? extends T> getDelegatedTarget() {
+    return delegate;
+  }
+
+  @Override
+  Object getDelegatedHopSource() {
+    return source;
+  }
+
+  @Override
+  Provider<T> makeProvider(InjectorImpl injector, Dependency<?> dependency) {
+    return makeDelegatingProvider(this, injector, dependency);
+  }
+
+  @Override
+  Provider<T> makeProviderForKey(InjectorImpl injector, Key<?> key) {
+    return makeDelegatingProvider(this, injector, key);
+  }
+
   @Override
   public T get(InternalContext context, Dependency<?> dependency, boolean linked)
       throws InternalProvisionException {
@@ -61,6 +84,30 @@ final class ExposedKeyFactory<T> extends InternalFactory<T> implements CreationL
       return delegate.get(context, dependency, linked);
     } catch (InternalProvisionException ipe) {
       throw ipe.addSource(source);
+    }
+  }
+
+  @Override
+  T getSingleUse(InternalContext context, Dependency<?> dependency, boolean linked)
+      throws InternalProvisionException {
+    try {
+      return delegate.getSingleUse(context, dependency, linked);
+    } catch (InternalProvisionException ipe) {
+      throw ipe.addSource(source);
+    }
+  }
+
+  @Override
+  @Nullable
+  Object getConstantValueIfAvailable(int remainingHops) {
+    if (remainingHops <= 0) {
+      return NOT_CONSTANT;
+    }
+    InternalFactory<T> localDelegate = delegate;
+    if (localDelegate == null) {
+      return null;
+    } else {
+      return localDelegate.getConstantValueIfAvailable(remainingHops - 1);
     }
   }
 

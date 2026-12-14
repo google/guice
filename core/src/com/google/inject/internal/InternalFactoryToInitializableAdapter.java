@@ -20,6 +20,7 @@ import static com.google.common.base.Preconditions.checkNotNull;
 
 import com.google.inject.spi.Dependency;
 import com.google.inject.spi.ProviderInstanceBinding;
+import java.lang.invoke.MethodHandle;
 
 /**
  * Adapts {@link ProviderInstanceBinding} providers, ensuring circular proxies fail (or proxy)
@@ -30,7 +31,10 @@ import com.google.inject.spi.ProviderInstanceBinding;
 final class InternalFactoryToInitializableAdapter<T> extends ProviderInternalFactory<T> {
 
   private final ProvisionListenerStackCallback<T> provisionCallback;
-  private final Initializable<? extends jakarta.inject.Provider<? extends T>> initializable;
+  // Holds Initializable<Provider<? extends T>> until READY, then promotes directly to the ready
+  // Provider so InjectableReference can be garbage collected. Initializable is package-private, so
+  // a ready Provider can never implement Initializable.
+  private volatile Object readyOrInitializable;
 
   public InternalFactoryToInitializableAdapter(
       Class<? super T> rawType,
@@ -40,24 +44,57 @@ final class InternalFactoryToInitializableAdapter<T> extends ProviderInternalFac
       int circularFactoryId) {
     super(rawType, source, circularFactoryId);
     this.provisionCallback = provisionCallback;
-    this.initializable = checkNotNull(initializable, "provider");
+    this.readyOrInitializable = checkNotNull(initializable, "provider");
   }
 
   @Override
   public T get(InternalContext context, Dependency<?> dependency, boolean linked)
       throws InternalProvisionException {
-    return circularGet(initializable.get(context), context, dependency, provisionCallback);
+    Object x = readyOrInitializable;
+    jakarta.inject.Provider<? extends T> provider;
+    if (x instanceof Initializable) {
+      @SuppressWarnings(
+          "unchecked") // only Initializable<Provider<? extends T>> or Provider is stored
+      Initializable<? extends jakarta.inject.Provider<? extends T>> init =
+          (Initializable<? extends jakarta.inject.Provider<? extends T>>) x;
+      provider = init.get(context);
+      jakarta.inject.Provider<? extends T> ready = init.getIfReady();
+      if (ready != null) {
+        readyOrInitializable = ready;
+      }
+    } else {
+      @SuppressWarnings(
+          "unchecked") // only Initializable<Provider<? extends T>> or Provider is stored
+      jakarta.inject.Provider<? extends T> readyProvider = (jakarta.inject.Provider<? extends T>) x;
+      provider = readyProvider;
+    }
+    return circularGet(provider, context, dependency, provisionCallback);
   }
 
   @Override
   MethodHandleResult makeHandle(LinkageContext context, boolean linked) {
-    return makeCachable(
-        circularGetHandle(
-            InternalMethodHandles.initializableFactoryGetHandle(initializable), provisionCallback));
+    Object x = readyOrInitializable;
+    MethodHandle providerHandle;
+    if (x instanceof Initializable) {
+      @SuppressWarnings(
+          "unchecked") // only Initializable<Provider<? extends T>> or Provider is stored
+      Initializable<? extends jakarta.inject.Provider<? extends T>> init =
+          (Initializable<? extends jakarta.inject.Provider<? extends T>>) x;
+      jakarta.inject.Provider<? extends T> ready = init.getIfReady();
+      if (ready != null) {
+        readyOrInitializable = ready;
+        providerHandle = InternalMethodHandles.constantFactoryGetHandle(ready);
+      } else {
+        providerHandle = InternalMethodHandles.initializableFactoryGetHandle(init);
+      }
+    } else {
+      providerHandle = InternalMethodHandles.constantFactoryGetHandle(x);
+    }
+    return makeCachable(circularGetHandle(providerHandle, provisionCallback));
   }
 
   @Override
   public String toString() {
-    return initializable.toString();
+    return readyOrInitializable.toString();
   }
 }
