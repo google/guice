@@ -127,7 +127,8 @@ public class GuiceFilter implements Filter {
     HttpServletRequest originalRequest =
         (previous != null) ? previous.getOriginalRequest() : request;
     try {
-      RequestScoper.CloseableScope scope = new Context(originalRequest, request, response).open();
+      RequestScoper.CloseableScope scope =
+          new Context(previous, originalRequest, request, response).open();
       try {
         //dispatch across the servlet pipeline, ensuring web.xml's filterchain is honored
         filterPipeline.dispatch(servletRequest, servletResponse, filterChain);
@@ -179,13 +180,25 @@ public class GuiceFilter implements Filter {
     final HttpServletResponse response;
 
     // Synchronized to prevent two threads from using the same request
-    // scope concurrently.
-    final Lock lock = new ReentrantLock();
+    // scope concurrently. Contexts created while a request is being serviced
+    // share the lock of the context they replace, so the lock held by the
+    // request thread also guards the contexts seen by filters and servlets.
+    final Lock lock;
 
     Context(
         HttpServletRequest originalRequest,
         HttpServletRequest request,
         HttpServletResponse response) {
+      this(null, originalRequest, request, response);
+    }
+
+    /** Creates a context sharing the request scope lock of {@code previous}, if there is one. */
+    Context(
+        Context previous,
+        HttpServletRequest originalRequest,
+        HttpServletRequest request,
+        HttpServletResponse response) {
+      this.lock = (previous != null) ? previous.lock : new ReentrantLock();
       this.originalRequest = originalRequest;
       this.request = request;
       this.response = response;

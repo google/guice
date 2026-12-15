@@ -288,7 +288,8 @@ class ServletDefinition implements ProviderWithExtensionVisitor<ServletDefinitio
     GuiceFilter.Context previous = GuiceFilter.localContext.get();
     HttpServletRequest originalRequest =
         (previous != null) ? previous.getOriginalRequest() : request;
-    GuiceFilter.localContext.set(new GuiceFilter.Context(originalRequest, request, response));
+    GuiceFilter.localContext.set(
+        new GuiceFilter.Context(previous, originalRequest, request, response));
     try {
       httpServlet.get().service(request, response);
     } finally {
