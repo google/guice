@@ -61,86 +61,124 @@ public final class ServletScopes {
   private static final class RequestScope implements Scope {
     @Override
     public <T> Provider<T> scope(final Key<T> key, final Provider<T> creator) {
-      return new Provider<T>() {
-
-        /** Keys bound in request-scope which are handled directly by GuiceFilter. */
-        private final ImmutableSet<Key<?>> REQUEST_CONTEXT_KEYS =
-            ImmutableSet.of(
-                Key.get(HttpServletRequest.class),
-                Key.get(HttpServletResponse.class),
-                new Key<Map<String, String[]>>(RequestParameters.class) {});
-
-        @Override
-        public T get() {
-          // Check if the alternate request scope should be used, if no HTTP
-          // request is in progress.
-          if (null == GuiceFilter.localContext.get()) {
-
-            // NOTE(user): We don't need to synchronize on the scope map
-            // unlike the HTTP request because we're the only ones who have
-            // a reference to it, and it is only available via a threadlocal.
-            Context context = requestScopeContext.get();
-            if (null != context) {
-              @SuppressWarnings("unchecked")
-              T t = (T) context.map.get(key);
-
-              // Accounts for @Nullable providers.
-              if (NullObject.INSTANCE == t) {
-                return null;
-              }
-
-              if (t == null) {
-                t = creator.get();
-                if (!Scopes.isCircularProxy(t)) {
-                  // Store a sentinel for provider-given null values.
-                  context.map.put(key, t != null ? t : NullObject.INSTANCE);
-                }
-              }
-
-              return t;
-            } // else: fall into normal HTTP request scope and out of scope
-            // exception is thrown.
-          }
-
-          // Always synchronize and get/set attributes on the underlying request
-          // object since Filters may wrap the request and change the value of
-          // {@code GuiceFilter.getRequest()}.
-          //
-          // This _correctly_ throws up if the thread is out of scope.
-          HttpServletRequest request = GuiceFilter.getOriginalRequest(key);
-          if (REQUEST_CONTEXT_KEYS.contains(key)) {
-            // Don't store these keys as attributes, since they are handled by
-            // GuiceFilter itself.
-            return creator.get();
-          }
-          String name = key.toString();
-          synchronized (request) {
-            Object obj = request.getAttribute(name);
-            if (NullObject.INSTANCE == obj) {
-              return null;
-            }
-            @SuppressWarnings("unchecked")
-            T t = (T) obj;
-            if (t == null) {
-              t = creator.get();
-              if (!Scopes.isCircularProxy(t)) {
-                request.setAttribute(name, (t != null) ? t : NullObject.INSTANCE);
-              }
-            }
-            return t;
-          }
-        }
-
-        @Override
-        public String toString() {
-          return String.format("%s[%s]", creator, REQUEST);
-        }
-      };
+      return new RequestScopedProvider<>(key, creator);
     }
 
     @Override
     public String toString() {
       return "ServletScopes.REQUEST";
+    }
+  }
+
+  /**
+   * Provider for {@link #REQUEST}-scoped bindings.
+   *
+   * <p>Precomputes membership in {@link #REQUEST_CONTEXT_KEYS} once per binding and lazily caches
+   * the formatted HTTP request attribute name only on the HTTP servlet request path so non-HTTP
+   * {@link #scopeRequest} and {@code GuiceFilter}-managed context bindings retain no formatted key
+   * strings.
+   */
+  private static final class RequestScopedProvider<T> implements Provider<T> {
+    /** Keys bound in request-scope which are handled directly by GuiceFilter. */
+    private static final ImmutableSet<Key<?>> REQUEST_CONTEXT_KEYS =
+        ImmutableSet.of(
+            Key.get(HttpServletRequest.class),
+            Key.get(HttpServletResponse.class),
+            new Key<Map<String, String[]>>(RequestParameters.class) {});
+
+    private final Key<T> key;
+    private final Provider<T> creator;
+    private final boolean isRequestContextKey;
+
+    /**
+     * Cached {@code key.toString()} attribute name for HTTP servlet requests; populated lazily on
+     * first HTTP request lookup and published via {@code volatile} for thread-safe visibility.
+     */
+    private volatile String name;
+
+    RequestScopedProvider(Key<T> key, Provider<T> creator) {
+      this.key = key;
+      this.creator = creator;
+      this.isRequestContextKey = REQUEST_CONTEXT_KEYS.contains(key);
+    }
+
+    /**
+     * Returns the HTTP request attribute name for {@link #key}, lazily computing and caching it.
+     */
+    private String getAttributeName() {
+      String local = name;
+      if (local == null) {
+        local = key.toString();
+        name = local;
+      }
+      return local;
+    }
+
+    @Override
+    public T get() {
+      // Check if the alternate request scope should be used, if no HTTP
+      // request is in progress.
+      if (GuiceFilter.localContext.get() == null) {
+
+        // NOTE(user): We don't need to synchronize on the scope map
+        // unlike the HTTP request because we're the only ones who have
+        // a reference to it, and it is only available via a threadlocal.
+        Context context = requestScopeContext.get();
+        if (context != null) {
+          Object obj = context.map.get(key);
+
+          // Accounts for @Nullable providers.
+          if (obj == NullObject.INSTANCE) {
+            return null;
+          } else if (obj == null) {
+            T t = creator.get();
+            if (!Scopes.isCircularProxy(t)) {
+              // Store a sentinel for provider-given null values.
+              context.map.put(key, t != null ? t : NullObject.INSTANCE);
+            }
+            return t;
+          } else {
+            @SuppressWarnings("unchecked") // map values are always stored for this key's type T
+            T t = (T) obj;
+            return t;
+          }
+        } // else: fall into normal HTTP request scope and out of scope
+        // exception is thrown.
+      }
+
+      // Always synchronize and get/set attributes on the underlying request
+      // object since Filters may wrap the request and change the value of
+      // {@code GuiceFilter.getRequest()}.
+      //
+      // This _correctly_ throws up if the thread is out of scope.
+      HttpServletRequest request = GuiceFilter.getOriginalRequest(key);
+      if (isRequestContextKey) {
+        // Don't store these keys as attributes, since they are handled by
+        // GuiceFilter itself.
+        return creator.get();
+      }
+      String attrName = getAttributeName();
+      synchronized (request) {
+        Object obj = request.getAttribute(attrName);
+        if (obj == NullObject.INSTANCE) {
+          return null;
+        } else if (obj == null) {
+          T t = creator.get();
+          if (!Scopes.isCircularProxy(t)) {
+            request.setAttribute(attrName, (t != null) ? t : NullObject.INSTANCE);
+          }
+          return t;
+        } else {
+          @SuppressWarnings("unchecked") // attribute values are always stored for this key's type T
+          T t = (T) obj;
+          return t;
+        }
+      }
+    }
+
+    @Override
+    public String toString() {
+      return String.format("%s[%s]", creator, REQUEST);
     }
   }
 
