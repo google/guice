@@ -55,10 +55,6 @@ public class Key<T> {
 
   private final TypeLiteral<T> typeLiteral;
   private final int hashCode;
-  // This field is updated using the 'Data-Race-Ful' lazy intialization pattern
-  // See http://jeremymanson.blogspot.com/2008/12/benign-data-races-in-java.html for a detailed
-  // explanation.
-  private String toString;
 
   /**
    * Constructs a new key. Derives the type from this class's type parameter.
@@ -202,16 +198,10 @@ public class Key<T> {
     return this.hashCode;
   }
 
+  /** Returns a string representation of this key. */
   @Override
   public final String toString() {
-    // Note: to not introduce dangerous data races the field should only be read once in this
-    // method.
-    String local = toString;
-    if (local == null) {
-      local = "Key[type=" + typeLiteral + ", annotation=" + annotationStrategy + ']';
-      toString = local;
-    }
-    return local;
+    return "Key[type=" + typeLiteral + ", annotation=" + annotationStrategy + ']';
   }
 
   /** Gets a key for an injection type and an annotation strategy. */
