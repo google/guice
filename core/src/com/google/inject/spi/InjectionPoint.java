@@ -38,6 +38,7 @@ import java.lang.annotation.Annotation;
 import java.lang.reflect.AnnotatedElement;
 import java.lang.reflect.AnnotatedType;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Executable;
 import java.lang.reflect.Field;
 import java.lang.reflect.Member;
 import java.lang.reflect.Method;
@@ -67,6 +68,7 @@ import java.util.stream.Collectors;
 public final class InjectionPoint {
 
   private static final Logger logger = Logger.getLogger(InjectionPoint.class.getName());
+  private static final AnnotatedType[] EMPTY_ANNOTATED_TYPES = new AnnotatedType[0];
 
   private final boolean optional;
   private final Member member;
@@ -82,7 +84,7 @@ public final class InjectionPoint {
             new Errors(method),
             method,
             declaringType,
-            method.getAnnotatedParameterTypes(),
+            getAnnotatedParameterTypesWithoutPinning(method),
             method.getParameterAnnotations(),
             KotlinSupport.getInstance().getIsParameterKotlinNullablePredicate(method));
   }
@@ -99,9 +101,56 @@ public final class InjectionPoint {
             errors,
             constructor,
             declaringType,
-            constructor.getAnnotatedParameterTypes(),
+            getAnnotatedParameterTypesWithoutPinning(constructor),
             constructor.getParameterAnnotations(),
             KotlinSupport.getInstance().getIsParameterKotlinNullablePredicate(constructor));
+  }
+
+  /**
+   * Returns {@link Executable#getAnnotatedParameterTypes()} without permanently pinning OpenJDK's
+   * instance-scoped parameter reflection cache (e.g., {@code Executable.parameterData} / {@code
+   * parameters}) on {@code executable}.
+   *
+   * <p>In OpenJDK, {@link Executable#getAnnotatedParameterTypes()} populates an instance-scoped
+   * parameter reflection cache whenever generic signature metadata is present ({@code
+   * getGenericParameterTypes().getClass() != Class[].class}). Because that cache is stored on the
+   * {@link Method} or {@link Constructor} instance itself rather than its shared root copy,
+   * invoking it directly on {@link #member} pins {@code Parameter[]} and parameter-name strings for
+   * the lifetime of the injector. Querying a fresh reflection copy avoids that retention while
+   * preserving exact {@code @TYPE_USE} annotation semantics.
+   */
+  private static AnnotatedType[] getAnnotatedParameterTypesWithoutPinning(Executable executable) {
+    if (executable.getParameterCount() == 0) {
+      return EMPTY_ANNOTATED_TYPES;
+    }
+    Executable target = executable;
+    if (executable.getGenericParameterTypes().getClass() != Class[].class) {
+      try {
+        if (executable instanceof Method) {
+          Method method = (Method) executable;
+          Method copy =
+              method
+                  .getDeclaringClass()
+                  .getDeclaredMethod(method.getName(), method.getParameterTypes());
+          // getDeclaredMethod resolves by name and erased parameter types; verify the return type
+          // matches so another method sharing them (e.g. a non-javac method with a generic
+          // Signature) is not returned.
+          if (copy.getReturnType() == method.getReturnType()) {
+            target = copy;
+          }
+        } else if (executable instanceof Constructor) {
+          Constructor<?> constructor = (Constructor<?>) executable;
+          target =
+              constructor
+                  .getDeclaringClass()
+                  .getDeclaredConstructor(constructor.getParameterTypes());
+        }
+      } catch (NoSuchMethodException | SecurityException | LinkageError ignored) {
+        // Fall through to query the original executable directly (e.g. if an unrelated non-public
+        // member on the declaring class references an absent optional type).
+      }
+    }
+    return target.getAnnotatedParameterTypes();
   }
 
   InjectionPoint(TypeLiteral<?> declaringType, Field field, boolean optional) {
