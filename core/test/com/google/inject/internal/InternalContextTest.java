@@ -39,6 +39,7 @@ import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
@@ -53,6 +54,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 import java.util.stream.IntStream;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -1128,13 +1130,31 @@ public final class InternalContextTest {
   }
 
   private static void awaitWaitingState(Thread thread) {
-    long deadlineNanos = System.nanoTime() + Duration.ofSeconds(5).toNanos();
-    while (thread.getState() != Thread.State.WAITING
-        && !Thread.currentThread().isInterrupted()
-        && System.nanoTime() < deadlineNanos) {
-      Thread.onSpinWait();
+    long deadlineNanos = System.nanoTime() + Duration.ofSeconds(8).toNanos();
+    while (!Thread.currentThread().isInterrupted() && System.nanoTime() < deadlineNanos) {
+      if (thread.getState() == Thread.State.WAITING && isInCycleDetectingLock(thread)) {
+        return;
+      }
+      LockSupport.parkNanos(Duration.ofMillis(1).toNanos());
     }
-    assertThat(thread.getState()).isEqualTo(Thread.State.WAITING);
+    throw new AssertionError(
+        "Timed out waiting for "
+            + thread
+            + " to park in CycleDetectingLock; last state="
+            + thread.getState()
+            + ", stack="
+            + Arrays.toString(thread.getStackTrace()));
+  }
+
+  private static boolean isInCycleDetectingLock(Thread thread) {
+    String lockClassPrefix = CycleDetectingLock.class.getName();
+    for (StackTraceElement frame : thread.getStackTrace()) {
+      if (frame.getClassName().startsWith(lockClassPrefix)
+          && frame.getMethodName().equals("lockOrDetectPotentialLocksCycle")) {
+        return true;
+      }
+    }
+    return false;
   }
 
   @Test
