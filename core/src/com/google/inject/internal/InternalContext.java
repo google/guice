@@ -98,6 +98,12 @@ public abstract class InternalContext implements AutoCloseable {
   private Dependency<?> dependency;
 
   /**
+   * The {@link ProviderToInternalFactoryAdapter} that owns {@link #dependency}, used to prevent
+   * stale outer dependencies from leaking into nested custom-scope direct-provider cache misses.
+   */
+  @Nullable private Object dependencyOwner;
+
+  /**
    * The number of times {@link #enter()} has been called + 1 for initial construction. This value
    * is decremented when {@link #close()} is called.
    */
@@ -197,6 +203,16 @@ public abstract class InternalContext implements AutoCloseable {
   }
 
   /**
+   * Returns the unscoped {@link ProviderToInternalFactoryAdapter} that owns the current {@link
+   * #dependency} (set by {@link InternalFactoryToScopedProviderAdapter}), or {@code null} if unset
+   * or owned by an untagged caller.
+   */
+  @Nullable
+  Object getDependencyOwner() {
+    return dependencyOwner;
+  }
+
+  /**
    * Used to set the current dependency.
    *
    * <p>The currentDependency field is only used by InternalFactoryToProviderAdapter to propagate
@@ -204,6 +220,16 @@ public abstract class InternalContext implements AutoCloseable {
    */
   void setDependency(Dependency<?> dependency) {
     this.dependency = dependency;
+    this.dependencyOwner = null;
+  }
+
+  /**
+   * Sets both the current dependency and the owning unscoped adapter (or {@code null} when clearing
+   * both).
+   */
+  void setDependency(@Nullable Dependency<?> dependency, @Nullable Object dependencyOwner) {
+    this.dependency = dependency;
+    this.dependencyOwner = dependencyOwner;
   }
 
   @VisibleForTesting

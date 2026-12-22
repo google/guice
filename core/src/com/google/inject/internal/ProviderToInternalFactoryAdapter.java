@@ -16,8 +16,11 @@
 
 package com.google.inject.internal;
 
+import com.google.errorprone.annotations.concurrent.LazyInit;
+import com.google.inject.Key;
 import com.google.inject.Provider;
 import com.google.inject.spi.Dependency;
+import javax.annotation.Nullable;
 
 /**
  * A provider that wraps an internal factory in order to pass to Scope instances.
@@ -47,21 +50,94 @@ public class ProviderToInternalFactoryAdapter<T> implements Provider<T> {
     return new ProviderToInternalFactoryAdapter<>(injector, internalFactory);
   }
 
+  /**
+   * Creates an unscoped adapter for a non-singleton custom scope. When method handles are disabled,
+   * returns a {@link KeyedProviderToInternalFactoryAdapter} so direct zero-context scope providers
+   * can resolve a fallback {@link Dependency} on cache misses.
+   */
+  static <T> ProviderToInternalFactoryAdapter<T> createForCustomScope(
+      InjectorImpl injector, InternalFactory<? extends T> internalFactory, Key<T> key) {
+    if (InternalFlags.getUseMethodHandlesOption()) {
+      return InternalMethodHandles.makeScopedProvider(internalFactory, injector);
+    }
+
+    return new KeyedProviderToInternalFactoryAdapter<>(injector, internalFactory, key);
+  }
+
   protected ProviderToInternalFactoryAdapter(
       InjectorImpl injector, InternalFactory<? extends T> internalFactory) {
     this.injector = injector;
     this.internalFactory = internalFactory;
   }
 
+  /**
+   * Resolves the {@link Dependency} for this unscoped creation given the previous context
+   * dependency and its owning adapter.
+   */
+  Dependency<?> resolveDependency(Dependency<?> prevDep, @Nullable Object prevOwner) {
+    return prevDep;
+  }
+
   @Override
   public T get() {
     InternalContext context = injector.enterContext();
+    Dependency<?> prevDep = context.getDependency();
+    Object prevOwner = context.getDependencyOwner();
+    Dependency<?> dep = resolveDependency(prevDep, prevOwner);
+    // Clear the outer dependency while executing the unscoped factory so nested custom-scope
+    // direct providers never mistake an enclosing scope's dependency for their own.
+    if (prevDep != null || prevOwner != null) {
+      context.setDependency(null, null);
+    }
     try {
-      return doGet(context, context.getDependency());
+      return doGet(context, dep);
     } catch (InternalProvisionException e) {
       throw e.toProvisionException();
     } finally {
+      if (prevDep != null || prevOwner != null) {
+        context.setDependency(prevDep, prevOwner);
+      }
       context.close();
+    }
+  }
+
+  /**
+   * Non-singleton custom-scope adapter that lazily materializes a freestanding {@link Dependency}
+   * from its {@link Key} on cache misses while isolating nested scopes from stale outer
+   * dependencies.
+   */
+  static final class KeyedProviderToInternalFactoryAdapter<T>
+      extends ProviderToInternalFactoryAdapter<T> {
+    // Stores Key<T> initially and promotes lazily to Dependency<T> on first miss to avoid eager
+    // Dependency allocation per custom-scoped binding at injector build time.
+    @LazyInit private Object keyOrDependency;
+
+    KeyedProviderToInternalFactoryAdapter(
+        InjectorImpl injector, InternalFactory<? extends T> internalFactory, Key<T> key) {
+      super(injector, internalFactory);
+      this.keyOrDependency = key;
+    }
+
+    Key<?> getKey() {
+      Object current = this.keyOrDependency;
+      return (current instanceof Dependency)
+          ? ((Dependency<?>) current).getKey()
+          : (Key<?>) current;
+    }
+
+    @Override
+    Dependency<?> resolveDependency(Dependency<?> prevDep, @Nullable Object prevOwner) {
+      Object current = this.keyOrDependency;
+      if (prevOwner == this && prevDep != null) {
+        return prevDep;
+      } else if (current instanceof Dependency) {
+        return (Dependency<?>) current;
+      } else {
+        @SuppressWarnings("unchecked") // Initialized to Key<T>; only replaced by Dependency<T>.
+        Dependency<T> dep = Dependency.get((Key<T>) current);
+        this.keyOrDependency = dep;
+        return dep;
+      }
     }
   }
 

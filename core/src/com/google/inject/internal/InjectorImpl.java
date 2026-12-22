@@ -1293,7 +1293,8 @@ final class InjectorImpl implements Injector, Lookups {
   /** Only to be called by the {@link SingletonScope} provider. */
   @Nullable
   InternalContext getLocalContext() {
-    return (InternalContext) localContext.get()[0];
+    Object[] reference = localContext.get();
+    return reference == null ? null : (InternalContext) reference[0];
   }
 
   /**

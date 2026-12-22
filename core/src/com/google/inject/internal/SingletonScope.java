@@ -209,7 +209,7 @@ public class SingletonScope implements Scope {
               creationLock.unlock();
             }
           } else {
-            if (context == null) {
+            if (injector == null) {
               throw new ProvisionException(
                   ImmutableList.of(createCycleDependenciesMessage(locksCycle, null)));
             }
@@ -218,16 +218,25 @@ public class SingletonScope implements Scope {
               // guarantee thread-safety for instance and proxies initialization
               if (instance == null) {
                 // creating a proxy to satisfy circular dependency across several threads
+                Object dependencyOwner = context != null ? context.getDependencyOwner() : null;
+                @SuppressWarnings("ReferenceEquality") // identity ownership check vs scope adapter
                 Dependency<?> dependency =
-                    Preconditions.checkNotNull(
-                        context.getDependency(), "internalContext.getDependency()");
-                Class<?> rawType = dependency.getKey().getTypeLiteral().getRawType();
+                    (context != null && (dependencyOwner == null || dependencyOwner == creator))
+                        ? context.getDependency()
+                        : null;
+                Class<?> rawType =
+                    dependency != null
+                        ? dependency.getKey().getTypeLiteral().getRawType()
+                        : key.getTypeLiteral().getRawType();
+                boolean circularProxiesEnabled =
+                    context != null
+                        ? context.areCircularProxiesEnabled()
+                        : !injector.options.disableCircularProxies;
 
                 try {
-                  if (!context.areCircularProxiesEnabled()) {
+                  if (!circularProxiesEnabled) {
                     throw InternalProvisionException.circularDependenciesDisabled(rawType);
-                  }
-                  if (!rawType.isInterface()) {
+                  } else if (!rawType.isInterface()) {
                     throw InternalProvisionException.cannotProxyClass(rawType);
                   }
 
