@@ -72,7 +72,8 @@ class FilterChainInvocation implements FilterChain {
     HttpServletResponse response = (HttpServletResponse) servletResponse;
     HttpServletRequest originalRequest =
         (previous != null) ? previous.getOriginalRequest() : request;
-    GuiceFilter.localContext.set(new GuiceFilter.Context(originalRequest, request, response));
+    GuiceFilter.localContext.set(
+        new GuiceFilter.Context(previous, originalRequest, request, response));
     try {
       Filter filter = findNextFilter(request);
       if (filter != null) {
