@@ -788,4 +788,31 @@ public class BinderTest extends TestCase {
             injector.getInstance(HasImplementedByThatWantsExplicitClass.class);
     assertThat(hasser.jac).isInstanceOf(AnotherClass.class);
   }
+
+  public void testExceptionInConfigureSuppressesMissingImplementationErrors() {
+    class ThrowingModule extends AbstractModule {
+      @Override
+      protected void configure() {
+        if (true) {
+          throw new RuntimeException("Exception thrown!");
+        }
+        bind(Runnable.class).toInstance(() -> {});
+      }
+
+      @Provides
+      String provideString(Runnable runnable) {
+        return "Result";
+      }
+    }
+
+    try {
+      Guice.createInjector(new ThrowingModule());
+      fail("Expected CreationException");
+    } catch (CreationException e) {
+      String message = e.getMessage();
+      assertContains(message, "Exception thrown!");
+      assertFalse(message, message.contains("No implementation for"));
+      assertEquals(1, e.getErrorMessages().size());
+    }
+  }
 }
