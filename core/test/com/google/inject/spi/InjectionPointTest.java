@@ -35,11 +35,16 @@ import com.google.inject.internal.ErrorsException;
 import com.google.inject.name.Named;
 import com.google.inject.spi.InjectionPoint.Signature;
 import java.io.IOException;
+import java.lang.annotation.ElementType;
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
+import java.lang.annotation.Target;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import junit.framework.TestCase;
@@ -519,6 +524,120 @@ public class InjectionPointTest extends TestCase {
     @SuppressWarnings("OverridesGuiceInjectableMethod")
     @Override
     public void gFirstThenAt() {}
+  }
+
+  public void testGenericConstructor_typeUseNullableParameter_detected() {
+    InjectionPoint ctorPoint = InjectionPoint.forConstructorOf(GenericTypeUseTarget.class);
+
+    assertThat(ctorPoint.getDependencies()).hasSize(2);
+    assertThat(ctorPoint.getDependencies().get(0).isNullable()).isTrue();
+    assertThat(ctorPoint.getDependencies().get(1).isNullable()).isFalse();
+  }
+
+  public void testGenericMethod_typeUseNullableParameter_detected() throws Exception {
+    Method genericMethod =
+        GenericTypeUseTarget.class.getDeclaredMethod("injectGeneric", List.class, List.class);
+
+    InjectionPoint methodPoint =
+        InjectionPoint.forMethod(genericMethod, TypeLiteral.get(GenericTypeUseTarget.class));
+
+    assertSame(genericMethod, methodPoint.getMember());
+    assertThat(methodPoint.getDependencies()).hasSize(2);
+    assertThat(methodPoint.getDependencies().get(0).isNullable()).isTrue();
+    assertThat(methodPoint.getDependencies().get(1).isNullable()).isFalse();
+  }
+
+  public void testZeroArgGenericMethod_forMethod_returnsEmptyDependencies() throws Exception {
+    Method zeroArgGenericMethod =
+        GenericTypeUseTarget.class.getDeclaredMethod("zeroArgGenericReturn");
+
+    InjectionPoint zeroArgPoint =
+        InjectionPoint.forMethod(zeroArgGenericMethod, TypeLiteral.get(GenericTypeUseTarget.class));
+
+    assertSame(zeroArgGenericMethod, zeroArgPoint.getMember());
+    assertThat(zeroArgPoint.getDependencies()).isEmpty();
+  }
+
+  public void testZeroArgGenericMethod_mismatchedDeclaringType_throwsIllegalArgumentException()
+      throws Exception {
+    Method zeroArgGenericMethod =
+        GenericTypeUseTarget.class.getDeclaredMethod("zeroArgGenericReturn");
+
+    TypeLiteral<Constructable> type = TypeLiteral.get(Constructable.class);
+
+    assertThrows(
+        IllegalArgumentException.class, () -> InjectionPoint.forMethod(zeroArgGenericMethod, type));
+  }
+
+  public void testCovariantGenericSub_realMethod_preservesGenericKeyAndTypeUseNullable() {
+    Method realMethod = findCovariantComputeMethod(/* bridge= */ false);
+
+    InjectionPoint realPoint =
+        InjectionPoint.forMethod(realMethod, TypeLiteral.get(CovariantGenericSub.class));
+
+    assertSame(realMethod, realPoint.getMember());
+    assertThat(realPoint.getDependencies()).hasSize(1);
+    assertThat(realPoint.getDependencies().get(0).getKey()).isEqualTo(new Key<List<String>>() {});
+    assertThat(realPoint.getDependencies().get(0).isNullable()).isTrue();
+  }
+
+  public void testCovariantGenericSub_bridgeMethod_preservesErasedKeyAndJdkNullabilityParity() {
+    Method bridgeMethod = findCovariantComputeMethod(/* bridge= */ true);
+
+    InjectionPoint bridgePoint =
+        InjectionPoint.forMethod(bridgeMethod, TypeLiteral.get(CovariantGenericSub.class));
+
+    assertSame(bridgeMethod, bridgePoint.getMember());
+    assertThat(bridgePoint.getDependencies()).hasSize(1);
+    assertThat(bridgePoint.getDependencies().get(0).getKey()).isEqualTo(Key.get(List.class));
+    // Assert parity with JDK reflection directly since javac's propagation of @TYPE_USE
+    // annotations onto synthetic bridge methods varies across JDK versions.
+    assertThat(bridgePoint.getDependencies().get(0).isNullable())
+        .isEqualTo(
+            bridgeMethod.getAnnotatedParameterTypes()[0].isAnnotationPresent(
+                TypeUse.Nullable.class));
+  }
+
+  private static Method findCovariantComputeMethod(boolean bridge) {
+    for (Method m : CovariantGenericSub.class.getDeclaredMethods()) {
+      if (m.getName().equals("compute") && m.isBridge() == bridge) {
+        return m;
+      }
+    }
+    throw new AssertionError("Missing compute method (bridge=" + bridge + ")");
+  }
+
+  private static class TypeUse {
+    @Retention(RetentionPolicy.RUNTIME)
+    @Target(ElementType.TYPE_USE)
+    @interface Nullable {}
+  }
+
+  @SuppressWarnings({"UnusedMethod", "UnusedVariable"}) // Inspected reflectively in tests.
+  private static class GenericTypeUseTarget {
+    @Inject
+    private GenericTypeUseTarget(
+        @TypeUse.Nullable List<String> nullableList, List<String> nonNullList) {}
+
+    private void injectGeneric(
+        @TypeUse.Nullable List<String> nullableList, List<String> nonNullList) {}
+
+    private ImmutableList<String> zeroArgGenericReturn() {
+      return ImmutableList.of();
+    }
+  }
+
+  @SuppressWarnings("UnusedMethod") // Inspected reflectively in tests.
+  private abstract static class CovariantGenericBase<T> {
+    abstract Object compute(List<T> items);
+  }
+
+  @SuppressWarnings({"UnusedMethod", "UnusedVariable"}) // Inspected reflectively in tests.
+  private static class CovariantGenericSub extends CovariantGenericBase<String> {
+    @Override
+    String compute(@TypeUse.Nullable List<String> items) {
+      return "";
+    }
   }
 
   static class RestrictedSuper {

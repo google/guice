@@ -16,14 +16,12 @@
 
 package com.google.inject.internal;
 
-import com.google.common.collect.ImmutableList;
-import com.google.common.collect.Sets;
+import static com.google.common.base.Preconditions.checkArgument;
+
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import com.google.inject.Binding;
 import com.google.inject.spi.Dependency;
 import com.google.inject.spi.ProvisionListener;
-import java.util.List;
-import java.util.Set;
 
 /**
  * Intercepts provisions with a stack of listeners.
@@ -32,32 +30,25 @@ import java.util.Set;
  */
 final class ProvisionListenerStackCallback<T> {
 
-  private static final ProvisionListener[] EMPTY_LISTENER = new ProvisionListener[0];
-
-  @SuppressWarnings({"rawtypes", "unchecked"})
-  private static final ProvisionListenerStackCallback<?> EMPTY_CALLBACK =
-      new ProvisionListenerStackCallback(null /* unused, so ok */, ImmutableList.of());
-
   private final ProvisionListener[] listeners;
   private final Binding<T> binding;
 
-  @SuppressWarnings("unchecked")
-  public static <T> ProvisionListenerStackCallback<T> emptyListener() {
-    return (ProvisionListenerStackCallback<T>) EMPTY_CALLBACK;
-  }
-
-  public ProvisionListenerStackCallback(Binding<T> binding, List<ProvisionListener> listeners) {
+  private ProvisionListenerStackCallback(Binding<T> binding, ProvisionListener[] listeners) {
     this.binding = binding;
-    if (listeners.isEmpty()) {
-      this.listeners = EMPTY_LISTENER;
-    } else {
-      Set<ProvisionListener> deDuplicated = Sets.newLinkedHashSet(listeners);
-      this.listeners = deDuplicated.toArray(new ProvisionListener[deDuplicated.size()]);
-    }
+    this.listeners = listeners;
   }
 
-  public boolean hasListeners() {
-    return listeners.length > 0;
+  /**
+   * Creates a callback reusing a pre-deduplicated, non-empty listener array.
+   *
+   * <p>The caller must not mutate {@code deduplicatedListeners} after passing it to this method.
+   * Because {@link #listeners} is {@code final}, the array reference and its pre-initialized
+   * elements are safely published upon construction (JLS §17.5).
+   */
+  static <T> ProvisionListenerStackCallback<T> fromDeduplicated(
+      Binding<T> binding, ProvisionListener[] deduplicatedListeners) {
+    checkArgument(deduplicatedListeners.length > 0, "listeners must be non-empty");
+    return new ProvisionListenerStackCallback<>(binding, deduplicatedListeners);
   }
 
   @CanIgnoreReturnValue

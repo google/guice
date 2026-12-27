@@ -333,15 +333,9 @@ public class ScopesTest {
     Asserts.assertNotSerializable(Scopes.SINGLETON);
   }
 
-  /**
-   * Scoped providers must not be non-static inner classes of {@link Scopes#SINGLETON}'s
-   * implementation. An implicit outer reference can pin the scope if a provider is retained from a
-   * long-lived thread-local (see github.com/google/guice/issues/1929).
-   */
   @Test
   public void testSingletonScopedProviderDoesNotRetainOuterScope() {
-    Provider<Object> unscoped = Providers.of(new Object());
-    Provider<Object> scoped = Scopes.SINGLETON.scope(Key.get(Object.class), unscoped);
+    Provider<Object> scoped = Scopes.SINGLETON.scope(Key.get(Object.class), Object::new);
 
     assertSame(scoped.get(), scoped.get());
 

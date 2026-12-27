@@ -2,9 +2,11 @@
 # For more information see: https://help.github.com/actions/language-and-framework-guides/building-and-testing-java-with-maven
 name: continuous-integration
 env:
-  USE_BAZEL_VERSION: '7.1.1'
   USE_JAVA_DISTRIBUTION: 'zulu'
   USE_JAVA_VERSION: '11'
+
+permissions:
+  contents: read
 
 on:
   push:
@@ -15,10 +17,10 @@ on:
       - master
 
 concurrency:
-  # On main branch, we don't want any jobs cancelled so the sha is used to name the group
-  # On PR branches, we cancel the job if new commits are pushed
-  # More info: https://stackoverflow.com/a/68422069/253468
-  group: ${{ (github.ref == 'refs/heads/master') && format('ci-main-{0}', github.sha) || format('ci-main-{0}', github.ref) }}
+  # For a PR, cancel a job if a new commit is pushed.
+  # For other pushes to branches, don't cancel jobs.
+  # https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#example-using-a-fallback-value
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -40,6 +42,8 @@ jobs:
     name: Test using Maven with JDK ${{ matrix.java }} on ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/maven-test
 
   # Note: We can't fold this into the matrix because it changes the `steps`,
@@ -62,6 +66,8 @@ jobs:
     name: Test using Bazel with JDK ${{ matrix.java }} on ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/bazel-test
 
   bazel-build:
@@ -69,6 +75,8 @@ jobs:
     name: Bazel Build
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/bazel-build
 
   local-artifact-tests:
@@ -77,6 +85,8 @@ jobs:
     name: Local Artifact Tests
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/local-artifact-tests
 
   publish:
@@ -87,6 +97,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/publish-snapshot
         env:
           GH_TOKEN: ${{ secrets.GH_TOKEN }}

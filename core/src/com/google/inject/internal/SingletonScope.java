@@ -99,15 +99,9 @@ public class SingletonScope implements Scope {
     return new SingletonProvider<T>(key, creator);
   }
 
-  /**
-   * Static nested provider so the scoped instance does not retain an implicit reference to the
-   * enclosing {@link SingletonScope}. Anonymous (non-static) providers capture {@code
-   * SingletonScope.this}, which can pin the scope (and anything it reaches) if a scoped provider is
-   * held from a long-lived thread-local or similar structure.
-   *
-   * @see <a href="https://github.com/google/guice/issues/1929">github.com/google/guice/issues/1929</a>
-   */
+  /** A scoped provider that does not capture the enclosing scope. */
   private static final class SingletonProvider<T> implements Provider<T> {
+    private final Key<T> key;
     private final Provider<T> creator;
 
     /**
@@ -156,6 +150,7 @@ public class SingletonScope implements Scope {
     @Nullable final InjectorImpl injector;
 
     SingletonProvider(Key<T> key, Provider<T> creator) {
+      this.key = key;
       this.creator = creator;
       this.creationLock = cycleDetectingLockFactory.create(key);
       // If we are getting called by Scoping
@@ -223,7 +218,7 @@ public class SingletonScope implements Scope {
             creationLock.unlock();
           }
         } else {
-          if (context == null) {
+          if (injector == null) {
             throw new ProvisionException(
                 ImmutableList.of(createCycleDependenciesMessage(locksCycle, null)));
           }
@@ -232,16 +227,25 @@ public class SingletonScope implements Scope {
             // guarantee thread-safety for instance and proxies initialization
             if (instance == null) {
               // creating a proxy to satisfy circular dependency across several threads
+              Object dependencyOwner = context != null ? context.getDependencyOwner() : null;
+              @SuppressWarnings("ReferenceEquality") // identity ownership check vs scope adapter
               Dependency<?> dependency =
-                  Preconditions.checkNotNull(
-                      context.getDependency(), "internalContext.getDependency()");
-              Class<?> rawType = dependency.getKey().getTypeLiteral().getRawType();
+                  (context != null && (dependencyOwner == null || dependencyOwner == creator))
+                      ? context.getDependency()
+                      : null;
+              Class<?> rawType =
+                  dependency != null
+                      ? dependency.getKey().getTypeLiteral().getRawType()
+                      : key.getTypeLiteral().getRawType();
+              boolean circularProxiesEnabled =
+                  context != null
+                      ? context.areCircularProxiesEnabled()
+                      : !injector.options.disableCircularProxies;
 
               try {
-                if (!context.areCircularProxiesEnabled()) {
+                if (!circularProxiesEnabled) {
                   throw InternalProvisionException.circularDependenciesDisabled(rawType);
-                }
-                if (!rawType.isInterface()) {
+                } else if (!rawType.isInterface()) {
                   throw InternalProvisionException.cannotProxyClass(rawType);
                 }
 

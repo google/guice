@@ -296,9 +296,16 @@ public abstract class Scoping {
     // NOTE: SingletonScope relies on the fact that we are passing a
     // ProviderToInternalFactoryAdapter here.  If you change the type make sure to update
     // SingletonScope as well.
-    Provider<T> scoped =
-        scope.scope(key, ProviderToInternalFactoryAdapter.create(injector, creator));
-    return InternalFactoryToScopedProviderAdapter.create(scope, scoped, source);
+    if (scope instanceof SingletonScope) {
+      Provider<T> scoped =
+          scope.scope(key, ProviderToInternalFactoryAdapter.create(injector, creator));
+      return InternalFactoryToScopedProviderAdapter.createForSingleton(scoped, source);
+    } else {
+      ProviderToInternalFactoryAdapter<T> unscoped =
+          ProviderToInternalFactoryAdapter.createForCustomScope(injector, creator, key);
+      Provider<T> scoped = scope.scope(key, unscoped);
+      return InternalFactoryToScopedProviderAdapter.createForCustomScope(scoped, unscoped, source);
+    }
   }
 
   /**

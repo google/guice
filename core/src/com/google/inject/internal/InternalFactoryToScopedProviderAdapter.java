@@ -23,12 +23,15 @@ import static java.lang.invoke.MethodType.methodType;
 
 import com.google.errorprone.annotations.Keep;
 import com.google.errorprone.annotations.concurrent.LazyInit;
+import com.google.inject.Key;
 import com.google.inject.Provider;
-import com.google.inject.Scope;
+import com.google.inject.ProvisionException;
+import com.google.inject.internal.ProviderToInternalFactoryAdapter.KeyedProviderToInternalFactoryAdapter;
 import com.google.inject.spi.Dependency;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MutableCallSite;
+import javax.annotation.Nullable;
 
 /**
  * A factory that wraps a provider that has been scoped.
@@ -36,21 +39,40 @@ import java.lang.invoke.MutableCallSite;
  * @author crazybob@google.com (Bob Lee)
  */
 class InternalFactoryToScopedProviderAdapter<T> extends InternalFactory<T> {
-  /** Creates a factory around a scoped provider. */
-  static <T> InternalFactoryToScopedProviderAdapter<T> create(
-      Scope scopeInstance, Provider<? extends T> provider, Object source) {
-    if (scopeInstance instanceof SingletonScope) {
-      return new ForSingletonScope<>(provider, source);
-    }
-    return new InternalFactoryToScopedProviderAdapter<>(provider, source);
+  /** Creates a factory around a {@link SingletonScope}-scoped provider. */
+  static <T> InternalFactoryToScopedProviderAdapter<T> createForSingleton(
+      Provider<? extends T> provider, Object source) {
+    return new ForSingletonScope<>(provider, source);
   }
 
-  private final Provider<? extends T> provider;
+  /** Creates a factory around a non-singleton custom-scoped provider. */
+  static <T> InternalFactoryToScopedProviderAdapter<T> createForCustomScope(
+      Provider<? extends T> provider,
+      ProviderToInternalFactoryAdapter<T> unscopedAdapter,
+      Object source) {
+    if (unscopedAdapter instanceof KeyedProviderToInternalFactoryAdapter) {
+      return new ForCustomScope<>(
+          provider, (KeyedProviderToInternalFactoryAdapter<T>) unscopedAdapter, source);
+    } else {
+      return new InternalFactoryToScopedProviderAdapter<>(provider, source);
+    }
+  }
+
+  final Provider<? extends T> provider;
   final Object source;
 
   private InternalFactoryToScopedProviderAdapter(Provider<? extends T> provider, Object source) {
     this.provider = checkNotNull(provider, "provider");
     this.source = checkNotNull(source, "source");
+  }
+
+  /**
+   * Returns the unscoped adapter that owns the dependency set on {@link InternalContext} by this
+   * factory, or {@code null} for singleton/method-handle adapters.
+   */
+  @Nullable
+  Object getDependencyOwner() {
+    return null;
   }
 
   @Override
@@ -61,7 +83,9 @@ class InternalFactoryToScopedProviderAdapter<T> extends InternalFactory<T> {
     // create proxies of super-interfaces to support cyclic dependencies.  It would be nice to
     // drop the setDependency method (and field), but that could only happen if cyclic proxies
     // were also dropped.
-    context.setDependency(dependency);
+    Dependency<?> prevDep = context.getDependency();
+    Object prevOwner = context.getDependencyOwner();
+    context.setDependency(dependency, getDependencyOwner());
     try {
       T t = provider.get();
       if (t == null && !dependency.isNullable()) {
@@ -70,6 +94,8 @@ class InternalFactoryToScopedProviderAdapter<T> extends InternalFactory<T> {
       return t;
     } catch (RuntimeException userException) {
       throw InternalProvisionException.errorInProvider(userException).addSource(source);
+    } finally {
+      context.setDependency(prevDep, prevOwner);
     }
   }
 
@@ -108,6 +134,104 @@ class InternalFactoryToScopedProviderAdapter<T> extends InternalFactory<T> {
   @Override
   public String toString() {
     return provider.toString();
+  }
+
+  static ProvisionException rethrowProviderError(
+      RuntimeException userException, Object source, Dependency<?> dependency) {
+    return InternalProvisionException.errorInProvider(userException)
+        .addSource(source)
+        .addSource(dependency)
+        .toProvisionException();
+  }
+
+  /**
+   * Non-singleton custom-scope adapter (used when method handles are disabled). Keeps zero extra
+   * fields on {@link ForSingletonScope} while enabling zero-context direct {@link Provider} fast
+   * paths for custom scopes such as {@code @RequestScoped}.
+   */
+  static final class ForCustomScope<T> extends InternalFactoryToScopedProviderAdapter<T> {
+    private final KeyedProviderToInternalFactoryAdapter<T> unscopedAdapter;
+
+    ForCustomScope(
+        Provider<? extends T> provider,
+        KeyedProviderToInternalFactoryAdapter<T> unscopedAdapter,
+        Object source) {
+      super(provider, source);
+      this.unscopedAdapter = checkNotNull(unscopedAdapter, "unscopedAdapter");
+    }
+
+    @Override
+    Object getDependencyOwner() {
+      return unscopedAdapter;
+    }
+
+    /**
+     * Returns whether a zero-context direct provider is safe for {@code lookupKey} on {@code
+     * lookupInjector}: both injectors must agree on {@code disableCircularProxies} (so cache misses
+     * entering the adapter's owning injector observe the same proxy policy), and either {@code
+     * lookupKey} equals the scoped key or circular proxies are disabled (so cache misses cannot
+     * attempt circular-proxy creation against {@code unscopedAdapter}'s key instead of {@code
+     * lookupKey}; {@link ScopedDirectProvider} still attaches {@code lookupKey} on top-level
+     * errors).
+     */
+    boolean canUseDirectProvider(InjectorImpl lookupInjector, Key<?> lookupKey) {
+      boolean lookupDisableProxies = lookupInjector.options.disableCircularProxies;
+      return lookupDisableProxies == unscopedAdapter.getInjector().options.disableCircularProxies
+          && (lookupKey.equals(unscopedAdapter.getKey()) || lookupDisableProxies);
+    }
+
+    @Override
+    public Provider<T> makeProvider(InjectorImpl injector, Dependency<?> dependency) {
+      if (dependency.getInjectionPoint() == null
+          && dependency.isNullable()
+          && canUseDirectProvider(injector, dependency.getKey())) {
+        return makeScopedDirectProvider(dependency);
+      } else {
+        return super.makeProvider(injector, dependency);
+      }
+    }
+
+    /**
+     * Returns a zero-context direct {@link Provider} that invokes the scoped provider without
+     * entering {@link InternalContext} on scope cache hits. Callers must ensure {@code dependency}
+     * is nullable and freestanding. On a cache miss, {@link
+     * KeyedProviderToInternalFactoryAdapter#get()} enters {@link InternalContext} lazily using the
+     * adapter's freestanding dependency.
+     */
+    Provider<T> makeScopedDirectProvider(Dependency<?> dependency) {
+      return new ScopedDirectProvider<>(provider, source, dependency);
+    }
+  }
+
+  /**
+   * Zero-context direct provider for nullable freestanding lookups backed by a custom scope. Keeps
+   * the hot {@link #get()} path to a single {@code provider.get()} call while attaching source
+   * attribution only if a {@link RuntimeException} is thrown.
+   */
+  static final class ScopedDirectProvider<T> implements Provider<T> {
+    private final Provider<? extends T> provider;
+    private final Object source;
+    private final Dependency<?> dependency;
+
+    ScopedDirectProvider(Provider<? extends T> provider, Object source, Dependency<?> dependency) {
+      this.provider = provider;
+      this.source = source;
+      this.dependency = dependency;
+    }
+
+    @Override
+    public T get() {
+      try {
+        return provider.get();
+      } catch (RuntimeException userException) {
+        throw rethrowProviderError(userException, source, dependency);
+      }
+    }
+
+    @Override
+    public String toString() {
+      return provider.toString();
+    }
   }
 
   /**
