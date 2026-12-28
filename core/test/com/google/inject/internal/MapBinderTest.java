@@ -35,6 +35,7 @@ import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import com.google.inject.AbstractModule;
 import com.google.inject.Asserts;
+import com.google.inject.Binder;
 import com.google.inject.Binding;
 import com.google.inject.BindingAnnotation;
 import com.google.inject.ConfigurationException;
@@ -67,6 +68,7 @@ import java.lang.annotation.ElementType;
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
+import java.lang.ref.Reference;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Method;
 import java.lang.reflect.Type;
@@ -1369,6 +1371,88 @@ public class MapBinderTest extends TestCase {
 
     Asserts.awaitClear(weakRef);
     WeakKeySetUtils.assertNotBanned(parentInjector, mapKey);
+  }
+
+  public void testMapBinderDoesNotRetainModuleOrBinder() {
+    MapBinderGcFixture fixture = createMapBinderInjector();
+    Asserts.awaitClear(fixture.moduleRef);
+    Asserts.awaitClear(fixture.binderRef);
+
+    assertThat(fixture.injector.getInstance(Key.get(new TypeLiteral<Map<String, String>>() {})))
+        .containsExactly("a", "1", "b", "2");
+    Map<String, Provider<String>> providerMap =
+        fixture.injector.getInstance(Key.get(new TypeLiteral<Map<String, Provider<String>>>() {}));
+    assertThat(providerMap.get("a").get()).isEqualTo("1");
+    assertThat(providerMap.get("b").get()).isEqualTo("2");
+
+    Map<String, Set<String>> multimap =
+        fixture.injector.getInstance(
+            Key.get(new TypeLiteral<Map<String, Set<String>>>() {}, named("multi")));
+    assertThat(multimap).containsExactly("x", ImmutableSet.of("1", "2"), "y", ImmutableSet.of("3"));
+
+    Collector unannotatedCollector = new Collector();
+    fixture
+        .injector
+        .getBinding(Key.get(new TypeLiteral<Map<String, String>>() {}))
+        .acceptTargetVisitor(unannotatedCollector);
+    assertNotNull(unannotatedCollector.mapbinding);
+    assertThat(unannotatedCollector.mapbinding.getEntries()).hasSize(2);
+
+    Collector multiCollector = new Collector();
+    fixture
+        .injector
+        .getBinding(Key.get(new TypeLiteral<Map<String, String>>() {}, named("multi")))
+        .acceptTargetVisitor(multiCollector);
+    assertNotNull(multiCollector.mapbinding);
+    assertThat(multiCollector.mapbinding.getEntries()).hasSize(3);
+
+    Reference.reachabilityFence(fixture.injector);
+  }
+
+  private static MapBinderGcFixture createMapBinderInjector() {
+    AtomicReference<WeakReference<Binder>> binderRef = new AtomicReference<>();
+    Module module = new NonLeakingMapBinderModule(binderRef);
+    WeakReference<Module> moduleRef = new WeakReference<>(module);
+    Injector injector = Guice.createInjector(module);
+    assertNotNull(binderRef.get());
+    return new MapBinderGcFixture(injector, moduleRef, binderRef.get());
+  }
+
+  private static final class MapBinderGcFixture {
+    final Injector injector;
+    final WeakReference<Module> moduleRef;
+    final WeakReference<Binder> binderRef;
+
+    MapBinderGcFixture(
+        Injector injector, WeakReference<Module> moduleRef, WeakReference<Binder> binderRef) {
+      this.injector = injector;
+      this.moduleRef = moduleRef;
+      this.binderRef = binderRef;
+    }
+  }
+
+  private static final class NonLeakingMapBinderModule extends AbstractModule {
+    private final AtomicReference<WeakReference<Binder>> binderRef;
+
+    NonLeakingMapBinderModule(AtomicReference<WeakReference<Binder>> binderRef) {
+      this.binderRef = binderRef;
+    }
+
+    @Override
+    protected void configure() {
+      binderRef.set(new WeakReference<>(binder()));
+      MapBinder<String, String> mapBinder =
+          MapBinder.newMapBinder(binder(), String.class, String.class);
+      mapBinder.addBinding("a").toInstance("1");
+      mapBinder.addBinding("b").toInstance("2");
+
+      MapBinder<String, String> multiMapBinder =
+          MapBinder.newMapBinder(binder(), String.class, String.class, named("multi"));
+      multiMapBinder.permitDuplicates();
+      multiMapBinder.addBinding("x").toInstance("1");
+      multiMapBinder.addBinding("x").toInstance("2");
+      multiMapBinder.addBinding("y").toInstance("3");
+    }
   }
 
   @SuppressWarnings("rawtypes")

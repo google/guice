@@ -102,6 +102,14 @@ public final class RealMultibinder<T> implements Module {
     this.bindingSelection = new BindingSelection<>(key);
   }
 
+  /**
+   * Returns the underlying selection metadata without exposing this {@link RealMultibinder} or its
+   * configuration-time {@link Binder}.
+   */
+  BindingSelection<T> getBindingSelection() {
+    return bindingSelection;
+  }
+
   @SuppressWarnings({"unchecked", "rawtypes"}) // we use raw Key to link bindings together.
   @Override
   public void configure(Binder binder) {
@@ -139,28 +147,6 @@ public final class RealMultibinder<T> implements Module {
 
   public LinkedBindingBuilder<T> addBinding() {
     return binder.bind(getKeyForNewItem());
-  }
-
-  // These methods are used by RealMapBinder
-
-  Key<Set<T>> getSetKey() {
-    return bindingSelection.getSetKey();
-  }
-
-  TypeLiteral<T> getElementTypeLiteral() {
-    return bindingSelection.getElementTypeLiteral();
-  }
-
-  String getSetName() {
-    return bindingSelection.getSetName();
-  }
-
-  boolean permitsDuplicates(Injector injector) {
-    return bindingSelection.permitsDuplicates(injector);
-  }
-
-  boolean containsElement(com.google.inject.spi.Element element) {
-    return bindingSelection.containsElement(element);
   }
 
   /**
@@ -508,7 +494,8 @@ public final class RealMultibinder<T> implements Module {
     }
   }
 
-  private static final class BindingSelection<T> {
+  /** Holds the binder-free selection metadata shared across multibinder providers. */
+  static final class BindingSelection<T> {
     // prior to initialization we declare just a dependency on the injector, but as soon as we are
     // initialized we swap to dependencies on the elements.
     private static final ImmutableSet<Dependency<?>> MODULE_DEPENDENCIES =

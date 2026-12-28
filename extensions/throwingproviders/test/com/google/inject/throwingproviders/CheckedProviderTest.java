@@ -23,18 +23,21 @@ import static com.google.inject.Asserts.assertContains;
 import static java.lang.annotation.ElementType.METHOD;
 import static java.lang.annotation.ElementType.TYPE;
 import static java.lang.annotation.RetentionPolicy.RUNTIME;
+import static org.junit.Assert.assertThrows;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.inject.AbstractModule;
 import com.google.inject.Asserts;
+import com.google.inject.Binder;
 import com.google.inject.BindingAnnotation;
 import com.google.inject.CreationException;
 import com.google.inject.Guice;
 import com.google.inject.Inject;
 import com.google.inject.Injector;
 import com.google.inject.Key;
+import com.google.inject.Module;
 import com.google.inject.OutOfScopeException;
 import com.google.inject.Provider;
 import com.google.inject.ProvisionException;
@@ -53,6 +56,8 @@ import java.lang.annotation.Annotation;
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
+import java.lang.ref.Reference;
+import java.lang.ref.WeakReference;
 import java.net.BindException;
 import java.rmi.AccessException;
 import java.rmi.RemoteException;
@@ -1692,5 +1697,135 @@ public class CheckedProviderTest extends TestCase {
 
   static class SubMockFoo extends MockFoo {
     public SubMockFoo() throws RemoteException, BindException {}
+  }
+
+  public void testThrowingProviderDoesNotRetainModuleOrBinder() throws Exception {
+    MockRemoteProvider<Foo> scopedTarget = new MockRemoteProvider<>();
+    MockRemoteProvider<Foo> unscopedTarget = new MockRemoteProvider<>();
+    TestScope scope = new TestScope();
+    ThrowingProviderGcFixture fixture =
+        createThrowingProviderInjector(scopedTarget, unscopedTarget, scope);
+
+    RemoteProvider<Foo> scopedProxy =
+        fixture.injector.getInstance(Key.get(remoteProviderOfFoo, Names.named("scoped")));
+    RemoteProvider<Foo> unscopedProxy =
+        fixture.injector.getInstance(Key.get(remoteProviderOfFoo, Names.named("unscoped")));
+    RemoteProvider<Foo> cxtorProxy =
+        fixture.injector.getInstance(Key.get(remoteProviderOfFoo, Names.named("cxtor")));
+
+    for (WeakReference<?> ref : fixture.refsToClear) {
+      Asserts.awaitClear(ref);
+    }
+
+    // Scoped proxy caches thrown exceptions within the scope.
+    RemoteException scopedEx = new RemoteException("scoped-boom");
+    scopedTarget.throwOnNextGet(scopedEx);
+    assertSame(scopedEx, assertThrows(RemoteException.class, scopedProxy::get));
+    scopedTarget.throwOnNextGet(null);
+    scopedTarget.setNextToReturn(new SimpleFoo("scoped-ok"));
+    assertSame(scopedEx, assertThrows(RemoteException.class, scopedProxy::get));
+    scope.beginNewScope();
+    assertEquals("scoped-ok", scopedProxy.get().s());
+
+    // Unscoped-exception proxy rethrows without caching in scope.
+    RemoteException unscopedEx = new RemoteException("unscoped-boom");
+    unscopedTarget.throwOnNextGet(unscopedEx);
+    assertSame(unscopedEx, assertThrows(RemoteException.class, unscopedProxy::get));
+    unscopedTarget.throwOnNextGet(null);
+    unscopedTarget.setNextToReturn(new SimpleFoo("unscoped-ok"));
+    assertEquals("unscoped-ok", unscopedProxy.get().s());
+
+    // Constructor-backed throwing provider still constructs and rethrows after GC.
+    MockFoo.nextToReturn = "cxtor-ok";
+    MockFoo.nextToThrow = null;
+    assertEquals("cxtor-ok", cxtorProxy.get().s());
+    RemoteException cxtorEx = new RemoteException("cxtor-boom");
+    MockFoo.nextToThrow = cxtorEx;
+    assertSame(cxtorEx, assertThrows(RemoteException.class, cxtorProxy::get));
+
+    Reference.reachabilityFence(fixture.injector);
+    Reference.reachabilityFence(scopedProxy);
+    Reference.reachabilityFence(unscopedProxy);
+    Reference.reachabilityFence(cxtorProxy);
+  }
+
+  private static ThrowingProviderGcFixture createThrowingProviderInjector(
+      MockRemoteProvider<Foo> scopedTarget,
+      MockRemoteProvider<Foo> unscopedTarget,
+      TestScope scope) {
+    List<WeakReference<?>> refsToClear = new ArrayList<>();
+    Module module =
+        new NonLeakingThrowingProviderModule(refsToClear, scopedTarget, unscopedTarget, scope);
+    refsToClear.add(new WeakReference<>(module));
+    Injector injector = Guice.createInjector(module);
+    // Module + root binder + sourced binder + 3 ThrowingProviderBinders + 3 SecondaryBinders.
+    assertThat(refsToClear).hasSize(9);
+    return new ThrowingProviderGcFixture(injector, ImmutableList.copyOf(refsToClear));
+  }
+
+  private static final class ThrowingProviderGcFixture {
+    final Injector injector;
+    final ImmutableList<WeakReference<?>> refsToClear;
+
+    ThrowingProviderGcFixture(Injector injector, ImmutableList<WeakReference<?>> refsToClear) {
+      this.injector = injector;
+      this.refsToClear = refsToClear;
+    }
+  }
+
+  private static final class NonLeakingThrowingProviderModule extends AbstractModule {
+    private final List<WeakReference<?>> refsToClear;
+    private final MockRemoteProvider<Foo> scopedTarget;
+    private final MockRemoteProvider<Foo> unscopedTarget;
+    private final TestScope scope;
+
+    NonLeakingThrowingProviderModule(
+        List<WeakReference<?>> refsToClear,
+        MockRemoteProvider<Foo> scopedTarget,
+        MockRemoteProvider<Foo> unscopedTarget,
+        TestScope scope) {
+      this.refsToClear = refsToClear;
+      this.scopedTarget = scopedTarget;
+      this.unscopedTarget = unscopedTarget;
+      this.scope = scope;
+    }
+
+    @Override
+    protected void configure() {
+      refsToClear.add(new WeakReference<>(binder()));
+      // Use a sourced binder so RecordingBinder.skipSources() returns this exact instance and
+      // any retained ThrowingProviderBinder/SecondaryBinder keeps sourcedBinder strongly reachable.
+      Binder sourcedBinder = binder().withSource("throwing-provider-test");
+      refsToClear.add(new WeakReference<>(sourcedBinder));
+
+      track(
+              refsToClear,
+              track(refsToClear, ThrowingProviderBinder.create(sourcedBinder))
+                  .bind(RemoteProvider.class, Foo.class))
+          .annotatedWith(Names.named("scoped"))
+          .to(scopedTarget)
+          .in(scope);
+
+      track(
+              refsToClear,
+              track(refsToClear, ThrowingProviderBinder.create(sourcedBinder))
+                  .bind(RemoteProvider.class, Foo.class))
+          .annotatedWith(Names.named("unscoped"))
+          .scopeExceptions(false)
+          .to(unscopedTarget)
+          .in(scope);
+
+      track(
+              refsToClear,
+              track(refsToClear, ThrowingProviderBinder.create(sourcedBinder))
+                  .bind(RemoteProvider.class, Foo.class))
+          .annotatedWith(Names.named("cxtor"))
+          .providing(MockFoo.class);
+    }
+
+    private static <T> T track(List<WeakReference<?>> refs, T instance) {
+      refs.add(new WeakReference<>(instance));
+      return instance;
+    }
   }
 }
