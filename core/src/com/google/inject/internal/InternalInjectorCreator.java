@@ -108,9 +108,23 @@ public final class InternalInjectorCreator {
       stopwatch.resetAndLog("Injector construction");
 
       initializeStatically();
+
+      // Compact before dynamic injection so all binding collections are immutable before user code
+      // can observe the injector or spawn threads.
+      for (InjectorShell shell : shells) {
+        shell.getInjector().getBindingData().compactAfterBuild();
+      }
     }
 
-    injectDynamically();
+    try {
+      injectDynamically();
+    } finally {
+      // Release the build-time type index after dynamic injection so steady-state injectors retain
+      // zero secondary index overhead.
+      for (InjectorShell shell : shells) {
+        shell.getInjector().getBindingData().finishBuild();
+      }
+    }
 
     if (shellBuilder.getStage() == Stage.TOOL) {
       // wrap the primaryInjector in a ToolStageInjector
@@ -125,11 +139,6 @@ public final class InternalInjectorCreator {
   private void initializeStatically() {
     processedBindingData.initializeBindings();
     stopwatch.resetAndLog("Binding initialization");
-
-    for (InjectorShell shell : shells) {
-      shell.getInjector().getBindingData().indexBindingsByType();
-    }
-    stopwatch.resetAndLog("Binding indexing");
 
     injectionRequestProcessor.process(shells);
     stopwatch.resetAndLog("Collecting injection requests");
@@ -151,7 +160,6 @@ public final class InternalInjectorCreator {
       ((DeferredLookups) shell.getInjector().lookups).initialize(errors);
     }
     stopwatch.resetAndLog("Provider verification");
-
 
     for (InjectorShell shell : shells) {
       if (!shell.getElements().isEmpty()) {

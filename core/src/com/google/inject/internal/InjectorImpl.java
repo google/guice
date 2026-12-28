@@ -55,7 +55,6 @@ import java.lang.annotation.Annotation;
 import java.lang.reflect.GenericArrayType;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
-import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -152,8 +151,8 @@ final class InjectorImpl implements Injector, Lookups {
     @SuppressWarnings("unchecked") // safe because we only put matching entries into the map
     var list =
         (List<Binding<T>>)
-            (List) bindingData.getIndexedExplicitBindings().get(checkNotNull(type, "type"));
-    return Collections.unmodifiableList(list);
+            (List) bindingData.getIndexedExplicitBindings(checkNotNull(type, "type"));
+    return list;
   }
 
   /** Returns the binding for {@code key} */
