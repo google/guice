@@ -25,6 +25,7 @@ public final class InternalClassesToSkipSources {
 
   public static ImmutableSet<Class<?>> classesToSkipSources() {
     return ImmutableSet.of(
+        BuildInterner.class,
         RealMapBinder.class,
         RealMapBinder.MultimapBinder.class,
         RealMultibinder.class,

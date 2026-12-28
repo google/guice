@@ -21,7 +21,9 @@ import static com.google.common.base.Preconditions.checkNotNull;
 import com.google.common.base.Objects;
 import com.google.inject.Binder;
 import com.google.inject.ConfigurationException;
+import com.google.inject.internal.BuildInterner;
 import java.util.Set;
+import javax.annotation.Nullable;
 
 /**
  * A request to inject the static fields and methods of a type. Requests are created explicitly in a
@@ -65,7 +67,11 @@ public final class StaticInjectionRequest implements Element {
    *     the valid injection points.
    */
   public Set<InjectionPoint> getInjectionPoints() throws ConfigurationException {
-    return InjectionPoint.forStaticMethodsAndFields(type);
+    return getInjectionPoints(null);
+  }
+
+  Set<InjectionPoint> getInjectionPoints(@Nullable BuildInterner interner) {
+    return InjectionPoint.forStaticMethodsAndFields(type, interner);
   }
 
   @Override

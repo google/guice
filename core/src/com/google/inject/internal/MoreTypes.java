@@ -24,6 +24,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.inject.ConfigurationException;
 import com.google.inject.Key;
 import com.google.inject.TypeLiteral;
+import com.google.inject.spi.Dependency;
 import com.google.inject.util.Types;
 import java.io.Serializable;
 import java.lang.reflect.Array;
@@ -35,6 +36,7 @@ import java.lang.reflect.TypeVariable;
 import java.lang.reflect.WildcardType;
 import java.util.Arrays;
 import java.util.NoSuchElementException;
+import javax.annotation.Nullable;
 
 /**
  * Static methods for working with types that we aren't publishing in the public {@code Types} API.
@@ -65,13 +67,57 @@ public class MoreTypes {
    * anonymous keys, so ensure we don't hold a ref to the containing module (or class) forever.
    */
   public static <T> Key<T> canonicalizeKey(Key<T> key) {
-    // If we know this isn't a subclass, return as-is.
-    // Otherwise, recreate the key to avoid the subclass
-    if (key.getClass() == Key.class) {
-      return key;
-    } else {
-      return key.ofType(key.getTypeLiteral());
+    return canonicalizeKey(key, null);
+  }
+
+  /**
+   * Canonicalizes {@code key}, interning it and its type metadata via {@code interner} when
+   * non-null.
+   */
+  public static <T> Key<T> canonicalizeKey(Key<T> key, @Nullable BuildInterner interner) {
+    if (interner == null) {
+      // If we know this isn't a subclass, return as-is.
+      // Otherwise, recreate the key to avoid the subclass
+      if (key.getClass() == Key.class) {
+        return key;
+      } else {
+        return key.ofType(key.getTypeLiteral());
+      }
     }
+    Key<T> existing = interner.findCanonicalKey(key);
+    if (existing != null) {
+      return existing;
+    }
+    TypeLiteral<T> typeLiteral = key.getTypeLiteral();
+    TypeLiteral<T> canonicalTypeLiteral = canonicalizeForKey(typeLiteral, interner);
+    Key<T> canonicalKey = key;
+    @SuppressWarnings("ReferenceEquality") // recreate only if TypeLiteral changed instance
+    boolean typeLiteralChanged = canonicalTypeLiteral != typeLiteral;
+    if (key.getClass() != Key.class || typeLiteralChanged) {
+      canonicalKey = key.ofType(canonicalTypeLiteral);
+    }
+    return interner.internCanonicalKey(canonicalKey);
+  }
+
+  /**
+   * Canonicalizes {@code dependency}'s key and, when freestanding ({@code injectionPoint == null},
+   * nullable, parameter index {@code -1}), interns the {@link Dependency} instance via {@code
+   * interner} when non-null.
+   */
+  @SuppressWarnings(
+      "ReferenceEquality") // preserve existing Dependency iff Key instance is unchanged
+  public static <T> Dependency<T> canonicalizeDependency(
+      Dependency<T> dependency, @Nullable BuildInterner interner) {
+    if (interner == null
+        || dependency.getInjectionPoint() != null
+        || !dependency.isNullable()
+        || dependency.getParameterIndex() != -1) {
+      return dependency;
+    }
+    Key<T> key = dependency.getKey();
+    Key<T> canonicalKey = canonicalizeKey(key, interner);
+    return interner.internFreestandingDependency(
+        canonicalKey, canonicalKey == key ? dependency : null);
   }
 
   /**
@@ -86,29 +132,75 @@ public class MoreTypes {
    * @throws ConfigurationException if {@code type} contains a type variable
    */
   public static <T> TypeLiteral<T> canonicalizeForKey(TypeLiteral<T> typeLiteral) {
+    return canonicalizeForKey(typeLiteral, null);
+  }
+
+  /**
+   * Canonicalizes {@code typeLiteral} for use in a {@link Key}, interning composite types and the
+   * resulting {@link TypeLiteral} via {@code interner} when non-null.
+   */
+  public static <T> TypeLiteral<T> canonicalizeForKey(
+      TypeLiteral<T> typeLiteral, @Nullable BuildInterner interner) {
     Type type = typeLiteral.getType();
     if (!isFullySpecified(type)) {
       Errors errors = new Errors().keyNotFullySpecified(typeLiteral);
       throw new ConfigurationException(errors.getMessages());
-    }
-
-    if (
+    } else if (
         typeLiteral.getRawType() == jakarta.inject.Provider.class) {
       ParameterizedType parameterizedType = (ParameterizedType) type;
-
+      Type providerType = Types.providerOf(getSharedTypeArguments(parameterizedType)[0]);
+      if (interner != null) {
+        providerType = canonicalize(providerType, interner);
+      }
       // the following casts are generally unsafe, but com.google.inject.Provider extends
       // jakarta.inject.Provider & jakarta.inject.Provider and is covariant
       @SuppressWarnings("unchecked")
-      TypeLiteral<T> guiceProviderType =
-          (TypeLiteral<T>)
-              TypeLiteral.get(Types.providerOf(getSharedTypeArguments(parameterizedType)[0]));
-      return guiceProviderType;
+      TypeLiteral<T> guiceProviderType = (TypeLiteral<T>) TypeLiteral.get(providerType);
+      return interner != null
+          ? interner.internCanonicalTypeLiteral(guiceProviderType)
+          : guiceProviderType;
+    } else {
+      @SuppressWarnings("unchecked") // PRIMITIVE_TO_WRAPPER maps TypeLiteral<T> to boxed T
+      TypeLiteral<T> wrappedPrimitives = (TypeLiteral<T>) PRIMITIVE_TO_WRAPPER.get(typeLiteral);
+      if (wrappedPrimitives != null) {
+        return interner != null
+            ? interner.internCanonicalTypeLiteral(wrappedPrimitives)
+            : wrappedPrimitives;
+      } else {
+        return canonicalizeNonPrimitiveTypeLiteral(typeLiteral, type, interner);
+      }
     }
+  }
 
-    @SuppressWarnings("unchecked")
-    TypeLiteral<T> wrappedPrimitives = (TypeLiteral<T>) PRIMITIVE_TO_WRAPPER.get(typeLiteral);
-    if (wrappedPrimitives != null) {
-      return wrappedPrimitives;
+  /**
+   * Canonicalizes {@code typeLiteral} without checking for type variables, converting {@code
+   * Provider} types, or wrapping primitives (for declaring types in {@link
+   * com.google.inject.spi.InjectionPoint}).
+   */
+  public static <T> TypeLiteral<T> canonicalizeTypeLiteral(
+      TypeLiteral<T> typeLiteral, @Nullable BuildInterner interner) {
+    if (interner == null) {
+      return typeLiteral;
+    }
+    return canonicalizeNonPrimitiveTypeLiteral(typeLiteral, typeLiteral.getType(), interner);
+  }
+
+  @SuppressWarnings("ReferenceEquality") // recreate only if Type instance changed during interning
+  private static <T> TypeLiteral<T> canonicalizeNonPrimitiveTypeLiteral(
+      TypeLiteral<T> typeLiteral, Type type, @Nullable BuildInterner interner) {
+    if (interner != null) {
+      TypeLiteral<T> existing = interner.getCanonicalTypeLiteral(typeLiteral);
+      if (existing != null) {
+        return existing;
+      }
+      Type canonicalType = canonicalize(type, interner);
+      TypeLiteral<T> canonical = typeLiteral;
+      if (typeLiteral.getClass() != TypeLiteral.class || canonicalType != type) {
+        @SuppressWarnings("unchecked") // canonicalType preserves the runtime type of typeLiteral
+        TypeLiteral<T> recreated = (TypeLiteral<T>) TypeLiteral.get(canonicalType);
+        canonical = recreated;
+      }
+      return interner.internCanonicalTypeLiteral(canonical);
     }
 
     // If we know this isn't a subclass, return as-is.
@@ -119,7 +211,7 @@ public class MoreTypes {
     // recreate the TypeLiteral to avoid anonymous TypeLiterals from holding refs to their
     // surrounding classes.
     @SuppressWarnings("unchecked")
-    TypeLiteral<T> recreated = (TypeLiteral<T>) TypeLiteral.get(typeLiteral.getType());
+    TypeLiteral<T> recreated = (TypeLiteral<T>) TypeLiteral.get(type);
     return recreated;
   }
 
@@ -163,6 +255,97 @@ public class MoreTypes {
       WildcardType w = (WildcardType) type;
       return new WildcardTypeImpl(w.getUpperBounds(), w.getLowerBounds());
 
+    } else {
+      // type is either serializable as-is or unsupported
+      return type;
+    }
+  }
+
+  /**
+   * Returns a canonical {@link Type} equivalent to {@code type}, interning composite types via
+   * {@code interner} when non-null.
+   */
+  @SuppressWarnings(
+      "ReferenceEquality") // identity checks detect whether child Type instances changed
+  public static Type canonicalize(Type type, @Nullable BuildInterner interner) {
+    if (interner == null) {
+      return canonicalize(type);
+    } else if (type instanceof Class) {
+      Class<?> c = (Class<?>) type;
+      return c.isArray()
+          ? interner.internCompositeType(
+              new GenericArrayTypeImpl(canonicalize(c.getComponentType(), interner)))
+          : c;
+    }
+    if (type instanceof CompositeType) {
+      Type existing = interner.getCompositeType(type);
+      if (existing != null) {
+        return existing;
+      }
+    }
+    if (type instanceof ParameterizedType) {
+      ParameterizedType p = (ParameterizedType) type;
+      Type owner = p.getOwnerType();
+      Type raw = p.getRawType();
+      Type[] args = getSharedTypeArguments(p);
+      Type canonicalOwner = owner == null ? null : canonicalize(owner, interner);
+      Type canonicalRaw = canonicalize(raw, interner);
+      boolean changed = canonicalOwner != owner || canonicalRaw != raw;
+      Type[] canonicalArgs = args;
+      for (int i = 0; i < args.length; i++) {
+        Type canonicalArg = canonicalize(args[i], interner);
+        if (canonicalArg != args[i]) {
+          if (canonicalArgs == args) {
+            canonicalArgs = args.clone();
+          }
+          canonicalArgs[i] = canonicalArg;
+          changed = true;
+        }
+      }
+      if (type instanceof CompositeType && !changed) {
+        return interner.internCompositeType(type);
+      } else {
+        return interner.internCompositeType(
+            new ParameterizedTypeImpl(canonicalOwner, canonicalRaw, canonicalArgs));
+      }
+    } else if (type instanceof GenericArrayType) {
+      GenericArrayType g = (GenericArrayType) type;
+      Type componentType = g.getGenericComponentType();
+      Type canonicalComponentType = canonicalize(componentType, interner);
+      if (type instanceof CompositeType && canonicalComponentType == componentType) {
+        return interner.internCompositeType(type);
+      } else {
+        return interner.internCompositeType(new GenericArrayTypeImpl(canonicalComponentType));
+      }
+    } else if (type instanceof WildcardType) {
+      WildcardType w = (WildcardType) type;
+      Type[] upperBounds = w.getUpperBounds();
+      Type[] lowerBounds = w.getLowerBounds();
+      if (upperBounds.length == 1 && lowerBounds.length <= 1) {
+        Type upperBound = upperBounds[0];
+        Type canonicalUpper = canonicalize(upperBound, interner);
+        if (lowerBounds.length == 1) {
+          Type lowerBound = lowerBounds[0];
+          Type canonicalLower = canonicalize(lowerBound, interner);
+          if (type instanceof CompositeType
+              && canonicalUpper == upperBound
+              && canonicalLower == lowerBound) {
+            return interner.internCompositeType(type);
+          } else {
+            return interner.internCompositeType(
+                new WildcardTypeImpl(new Type[] {canonicalUpper}, new Type[] {canonicalLower}));
+          }
+        } else {
+          if (type instanceof CompositeType && canonicalUpper == upperBound) {
+            return interner.internCompositeType(type);
+          } else {
+            return interner.internCompositeType(
+                new WildcardTypeImpl(new Type[] {canonicalUpper}, EMPTY_TYPE_ARRAY));
+          }
+        }
+      } else {
+        return interner.internCompositeType(new WildcardTypeImpl(upperBounds, lowerBounds));
+      }
     } else {
       // type is either serializable as-is or unsupported
       return type;

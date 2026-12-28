@@ -68,7 +68,7 @@ import javax.annotation.Nullable;
  *
  * @author crazybob@google.com (Bob Lee)
  */
-final class InjectorImpl implements Injector, Lookups {
+final class InjectorImpl implements Injector, Lookups, BuildInterner.Owner {
   public static final TypeLiteral<String> STRING_TYPE = TypeLiteral.get(String.class);
 
   /** Options that control how the injector behaves. */
@@ -119,6 +119,7 @@ final class InjectorImpl implements Injector, Lookups {
   final InjectorImpl parent;
   final InjectorOptions options;
   final InternalContext.CircularFactoryIdFactory circularFactoryIdFactory;
+  @Nullable private volatile BuildInterner buildInterner;
 
   Lookups lookups = new DeferredLookups(this);
 
@@ -129,11 +130,13 @@ final class InjectorImpl implements Injector, Lookups {
       InjectorImpl parent,
       InjectorBindingData bindingData,
       InjectorJitBindingData jitBindingData,
-      InjectorOptions injectorOptions) {
+      InjectorOptions injectorOptions,
+      @Nullable BuildInterner buildInterner) {
     this.parent = parent;
     this.bindingData = bindingData;
     this.jitBindingData = jitBindingData;
     this.options = injectorOptions;
+    this.buildInterner = buildInterner;
 
     if (parent != null) {
       localContext = parent.localContext;
@@ -269,6 +272,16 @@ final class InjectorImpl implements Injector, Lookups {
 
   InjectorJitBindingData getJitBindingData() {
     return jitBindingData;
+  }
+
+  @Override
+  @Nullable
+  public BuildInterner getBuildInterner() {
+    return buildInterner;
+  }
+
+  void clearBuildInterner() {
+    buildInterner = null;
   }
 
   /**
@@ -408,8 +421,11 @@ final class InjectorImpl implements Injector, Lookups {
 
     @SuppressWarnings("unchecked") // safe because T came from Key<MembersInjector<T>>
     TypeLiteral<T> instanceType =
-        (TypeLiteral<T>)
-            TypeLiteral.get(((ParameterizedType) membersInjectorType).getActualTypeArguments()[0]);
+        MoreTypes.canonicalizeTypeLiteral(
+            (TypeLiteral<T>)
+                TypeLiteral.get(
+                    ((ParameterizedType) membersInjectorType).getActualTypeArguments()[0]),
+            buildInterner);
     MembersInjector<T> membersInjector = membersInjectorStore.get(instanceType, errors);
 
     InternalFactory<MembersInjector<T>> factory =
@@ -855,7 +871,9 @@ final class InjectorImpl implements Injector, Lookups {
     }
 
     @SuppressWarnings("unchecked") // by definition, innerType == T, so this is safe
-    TypeLiteral<T> value = (TypeLiteral<T>) TypeLiteral.get(innerType);
+    TypeLiteral<T> value =
+        MoreTypes.canonicalizeTypeLiteral(
+            (TypeLiteral<T>) TypeLiteral.get(innerType), buildInterner);
     InternalFactory<TypeLiteral<T>> factory =
         ConstantFactory.create(value, SourceProvider.UNKNOWN_SOURCE);
     return new InstanceBindingImpl<TypeLiteral<T>>(
@@ -892,7 +910,9 @@ final class InjectorImpl implements Injector, Lookups {
 
     // Assume the provider provides an appropriate type. We double check at runtime.
     @SuppressWarnings("unchecked")
-    Key<? extends Provider<T>> providerKey = (Key<? extends Provider<T>>) Key.get(providerType);
+    Key<? extends Provider<T>> providerKey =
+        MoreTypes.canonicalizeKey(
+            (Key<? extends Provider<T>>) Key.get(providerType), buildInterner);
     ProvidedByInternalFactory<T> internalFactory =
         new ProvidedByInternalFactory<T>(
             rawType, providerType, providerKey, circularFactoryIdFactory.next());
@@ -935,7 +955,7 @@ final class InjectorImpl implements Injector, Lookups {
     Class<? extends T> subclass = (Class<? extends T>) implementationType;
 
     // Look up the target binding.
-    final Key<? extends T> targetKey = Key.get(subclass);
+    final Key<? extends T> targetKey = MoreTypes.canonicalizeKey(Key.get(subclass), buildInterner);
     Object source = rawType;
     FactoryProxy<T> factory = new FactoryProxy<>(this, key, targetKey, source);
     // Notify any callbacks that we have a new CreationListener that needs to be notified.
@@ -986,7 +1006,9 @@ final class InjectorImpl implements Injector, Lookups {
       throw errors.childBindingAlreadySet(key, sources).toException();
     }
 
-    key = MoreTypes.canonicalizeKey(key); // before storing the key long-term, canonicalize it.
+    key =
+        MoreTypes.canonicalizeKey(
+            key, buildInterner); // before storing the key long-term, canonicalize it.
     BindingImpl<T> binding = createJustInTimeBinding(key, errors, jitDisabled, jitType);
     jitBindingData.banKeyInParent(key, bindingData, binding.getSource());
     jitBindingData.putJitBinding(key, binding);
@@ -1248,7 +1270,7 @@ final class InjectorImpl implements Injector, Lookups {
   <T> Provider<T> getProviderForBindingImpl(Key<T> key) {
     Errors errors = new Errors(key);
     try {
-      return getProviderOrThrow(Dependency.get(key), errors);
+      return getProviderOrThrow(BuildInterner.getDependency(buildInterner, key), errors);
     } catch (ErrorsException e) {
       ConfigurationException exception =
           new ConfigurationException(errors.merge(e.getErrors()).getMessages());

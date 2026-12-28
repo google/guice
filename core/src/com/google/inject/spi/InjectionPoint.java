@@ -28,10 +28,12 @@ import com.google.inject.Inject;
 import com.google.inject.Key;
 import com.google.inject.TypeLiteral;
 import com.google.inject.internal.Annotations;
+import com.google.inject.internal.BuildInterner;
 import com.google.inject.internal.DeclaredMembers;
 import com.google.inject.internal.Errors;
 import com.google.inject.internal.ErrorsException;
 import com.google.inject.internal.KotlinSupport;
+import com.google.inject.internal.MoreTypes;
 import com.google.inject.internal.Nullability;
 import com.google.inject.internal.util.Classes;
 import java.lang.annotation.Annotation;
@@ -56,6 +58,7 @@ import java.util.function.Predicate;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 
 /**
  * A constructor, field or method that can receive injections. Typically this is a member with the
@@ -76,22 +79,36 @@ public final class InjectionPoint {
   private final ImmutableList<Dependency<?>> dependencies;
 
   InjectionPoint(TypeLiteral<?> declaringType, Method method, boolean optional) {
+    this(declaringType, method, optional, null);
+  }
+
+  InjectionPoint(
+      TypeLiteral<?> declaringType,
+      Method method,
+      boolean optional,
+      @Nullable BuildInterner interner) {
     this.member = method;
-    this.declaringType = declaringType;
+    this.declaringType = MoreTypes.canonicalizeTypeLiteral(declaringType, interner);
     this.optional = optional;
     this.dependencies =
         forMember(
             new Errors(method),
             method,
-            declaringType,
+            this.declaringType,
             getAnnotatedParameterTypesWithoutPinning(method),
             method.getParameterAnnotations(),
-            KotlinSupport.getInstance().getIsParameterKotlinNullablePredicate(method));
+            KotlinSupport.getInstance().getIsParameterKotlinNullablePredicate(method),
+            interner);
   }
 
   InjectionPoint(TypeLiteral<?> declaringType, Constructor<?> constructor) {
+    this(declaringType, constructor, null);
+  }
+
+  InjectionPoint(
+      TypeLiteral<?> declaringType, Constructor<?> constructor, @Nullable BuildInterner interner) {
     this.member = constructor;
-    this.declaringType = declaringType;
+    this.declaringType = MoreTypes.canonicalizeTypeLiteral(declaringType, interner);
     this.optional = false;
     Errors errors = new Errors(constructor);
     KotlinSupport.getInstance().checkConstructorParameterAnnotations(constructor, errors);
@@ -100,10 +117,45 @@ public final class InjectionPoint {
         forMember(
             errors,
             constructor,
-            declaringType,
+            this.declaringType,
             getAnnotatedParameterTypesWithoutPinning(constructor),
             constructor.getParameterAnnotations(),
-            KotlinSupport.getInstance().getIsParameterKotlinNullablePredicate(constructor));
+            KotlinSupport.getInstance().getIsParameterKotlinNullablePredicate(constructor),
+            interner);
+  }
+
+  InjectionPoint(TypeLiteral<?> declaringType, Field field, boolean optional) {
+    this(declaringType, field, optional, null);
+  }
+
+  InjectionPoint(
+      TypeLiteral<?> declaringType,
+      Field field,
+      boolean optional,
+      @Nullable BuildInterner interner) {
+    this.member = field;
+    this.declaringType = MoreTypes.canonicalizeTypeLiteral(declaringType, interner);
+    this.optional = optional;
+
+    Annotation[] annotations = getAnnotations(field);
+    Annotation[] typeUseAnnotations = field.getAnnotatedType().getAnnotations();
+    Errors errors = new Errors(field);
+    Key<?> key = null;
+    try {
+      key = Annotations.getKey(this.declaringType.getFieldType(field), field, annotations, errors);
+    } catch (ConfigurationException e) {
+      errors.merge(e.getErrorMessages());
+    } catch (ErrorsException e) {
+      errors.merge(e.getErrors());
+    }
+    errors.throwConfigurationExceptionIfErrorsExist();
+
+    boolean allowsNull =
+        Nullability.hasNullableAnnotation(annotations)
+            || Nullability.hasNullableAnnotation(typeUseAnnotations)
+            || KotlinSupport.getInstance().isNullable(field);
+    this.dependencies =
+        ImmutableList.<Dependency<?>>of(newDependency(key, allowsNull, -1, interner));
   }
 
   /**
@@ -153,38 +205,14 @@ public final class InjectionPoint {
     return target.getAnnotatedParameterTypes();
   }
 
-  InjectionPoint(TypeLiteral<?> declaringType, Field field, boolean optional) {
-    this.member = field;
-    this.declaringType = declaringType;
-    this.optional = optional;
-
-    Annotation[] annotations = getAnnotations(field);
-    Annotation[] typeUseAnnotations = field.getAnnotatedType().getAnnotations();
-    Errors errors = new Errors(field);
-    Key<?> key = null;
-    try {
-      key = Annotations.getKey(declaringType.getFieldType(field), field, annotations, errors);
-    } catch (ConfigurationException e) {
-      errors.merge(e.getErrorMessages());
-    } catch (ErrorsException e) {
-      errors.merge(e.getErrors());
-    }
-    errors.throwConfigurationExceptionIfErrorsExist();
-
-    boolean allowsNull =
-        Nullability.hasNullableAnnotation(annotations)
-            || Nullability.hasNullableAnnotation(typeUseAnnotations)
-            || KotlinSupport.getInstance().isNullable(field);
-    this.dependencies = ImmutableList.<Dependency<?>>of(newDependency(key, allowsNull, -1));
-  }
-
   private ImmutableList<Dependency<?>> forMember(
       Errors errors,
       Member member,
       TypeLiteral<?> type,
       AnnotatedType[] annotatedTypes,
       Annotation[][] parameterAnnotationsPerParameter,
-      Predicate<Integer> isParameterKotlinNullable) {
+      Predicate<Integer> isParameterKotlinNullable,
+      @Nullable BuildInterner interner) {
     List<Dependency<?>> dependencies = Lists.newArrayList();
     int index = 0;
 
@@ -197,7 +225,7 @@ public final class InjectionPoint {
             Nullability.hasNullableAnnotation(parameterAnnotations)
                 || Nullability.hasNullableAnnotation(typeAnnotations)
                 || isParameterKotlinNullable.test(index);
-        dependencies.add(newDependency(key, isNullable, index));
+        dependencies.add(newDependency(key, isNullable, index, interner));
         index++;
       } catch (ConfigurationException e) {
         errors.merge(e.getErrorMessages());
@@ -211,8 +239,10 @@ public final class InjectionPoint {
   }
 
   // This metohd is necessary to create a Dependency<T> with proper generic type information
-  private <T> Dependency<T> newDependency(Key<T> key, boolean allowsNull, int parameterIndex) {
-    return new Dependency<T>(this, key, allowsNull, parameterIndex);
+  private <T> Dependency<T> newDependency(
+      Key<T> key, boolean allowsNull, int parameterIndex, @Nullable BuildInterner interner) {
+    return new Dependency<T>(
+        this, MoreTypes.canonicalizeKey(key, interner), allowsNull, parameterIndex);
   }
 
   /** Returns the injected constructor, field, or method. */
@@ -300,13 +330,18 @@ public final class InjectionPoint {
    */
   public static <T> InjectionPoint forConstructor(
       Constructor<T> constructor, TypeLiteral<? extends T> type) {
+    return forConstructor(constructor, type, null);
+  }
+
+  static <T> InjectionPoint forConstructor(
+      Constructor<T> constructor, TypeLiteral<? extends T> type, @Nullable BuildInterner interner) {
     if (type.getRawType() != constructor.getDeclaringClass()) {
       new Errors(type)
           .constructorNotDefinedByType(constructor, type)
           .throwConfigurationExceptionIfErrorsExist();
     }
 
-    return new InjectionPoint(type, constructor);
+    return new InjectionPoint(type, constructor, interner);
   }
 
   /**
@@ -342,6 +377,11 @@ public final class InjectionPoint {
    * @since 5.0
    */
   public static InjectionPoint forConstructorOf(TypeLiteral<?> type, boolean atInjectRequired) {
+    return forConstructorOf(type, atInjectRequired, null);
+  }
+
+  static InjectionPoint forConstructorOf(
+      TypeLiteral<?> type, boolean atInjectRequired, @Nullable BuildInterner interner) {
     Class<?> rawType = getRawType(type.getType());
     Errors errors = new Errors(rawType);
 
@@ -370,7 +410,7 @@ public final class InjectionPoint {
     errors.throwConfigurationExceptionIfErrorsExist();
 
     if (injectableConstructor != null) {
-      return new InjectionPoint(type, injectableConstructor);
+      return new InjectionPoint(type, injectableConstructor, interner);
     }
 
     // If no annotated constructor is found, look for a no-arg constructor instead.
@@ -385,16 +425,11 @@ public final class InjectionPoint {
       }
 
       checkForMisplacedBindingAnnotations(noArgConstructor, errors);
-      return new InjectionPoint(type, noArgConstructor);
+      return new InjectionPoint(type, noArgConstructor, interner);
     } catch (NoSuchMethodException e) {
       errors.missingConstructor(type);
       throw new ConfigurationException(errors.getMessages());
     }
-  }
-
-  private static boolean isInjectableConstructor(Constructor<?> constructor) {
-    return constructor.isAnnotationPresent(Inject.class)
-        || constructor.isAnnotationPresent(jakarta.inject.Inject.class);
   }
 
   /**
@@ -410,6 +445,11 @@ public final class InjectionPoint {
     return forConstructorOf(TypeLiteral.get(type));
   }
 
+  private static boolean isInjectableConstructor(Constructor<?> constructor) {
+    return constructor.isAnnotationPresent(Inject.class)
+        || constructor.isAnnotationPresent(jakarta.inject.Inject.class);
+  }
+
   /**
    * Returns a new injection point for the specified method of {@code type}. This is useful for
    * extensions that need to build dependency graphs from arbitrary methods.
@@ -419,7 +459,12 @@ public final class InjectionPoint {
    * @since 4.0
    */
   public static <T> InjectionPoint forMethod(Method method, TypeLiteral<T> type) {
-    return new InjectionPoint(type, method, false);
+    return forMethod(method, type, null);
+  }
+
+  static <T> InjectionPoint forMethod(
+      Method method, TypeLiteral<T> type, @Nullable BuildInterner interner) {
+    return new InjectionPoint(type, method, false, interner);
   }
 
   /**
@@ -434,6 +479,11 @@ public final class InjectionPoint {
    *     the valid injection points.
    */
   public static Set<InjectionPoint> forStaticMethodsAndFields(TypeLiteral<?> type) {
+    return forStaticMethodsAndFields(type, null);
+  }
+
+  static Set<InjectionPoint> forStaticMethodsAndFields(
+      TypeLiteral<?> type, @Nullable BuildInterner interner) {
     Errors errors = new Errors();
 
     Set<InjectionPoint> result;
@@ -442,7 +492,7 @@ public final class InjectionPoint {
       errors.staticInjectionOnInterface(type.getRawType());
       result = null;
     } else {
-      result = getInjectionPoints(type, true, errors);
+      result = getInjectionPoints(type, true, errors, interner);
     }
 
     if (errors.hasErrors()) {
@@ -463,7 +513,12 @@ public final class InjectionPoint {
    *     the valid injection points.
    */
   public static Set<InjectionPoint> forStaticMethodsAndFields(Class<?> type) {
-    return forStaticMethodsAndFields(TypeLiteral.get(type));
+    return forStaticMethodsAndFields(type, null);
+  }
+
+  static Set<InjectionPoint> forStaticMethodsAndFields(
+      Class<?> type, @Nullable BuildInterner interner) {
+    return forStaticMethodsAndFields(TypeLiteral.get(type), interner);
   }
 
   /**
@@ -478,8 +533,13 @@ public final class InjectionPoint {
    *     the valid injection points.
    */
   public static Set<InjectionPoint> forInstanceMethodsAndFields(TypeLiteral<?> type) {
+    return forInstanceMethodsAndFields(type, null);
+  }
+
+  static Set<InjectionPoint> forInstanceMethodsAndFields(
+      TypeLiteral<?> type, @Nullable BuildInterner interner) {
     Errors errors = new Errors();
-    Set<InjectionPoint> result = getInjectionPoints(type, false, errors);
+    Set<InjectionPoint> result = getInjectionPoints(type, false, errors, interner);
     if (errors.hasErrors()) {
       throw new ConfigurationException(errors.getMessages()).withPartialValue(result);
     }
@@ -498,7 +558,12 @@ public final class InjectionPoint {
    *     the valid injection points.
    */
   public static Set<InjectionPoint> forInstanceMethodsAndFields(Class<?> type) {
-    return forInstanceMethodsAndFields(TypeLiteral.get(type));
+    return forInstanceMethodsAndFields(type, null);
+  }
+
+  static Set<InjectionPoint> forInstanceMethodsAndFields(
+      Class<?> type, @Nullable BuildInterner interner) {
+    return forInstanceMethodsAndFields(TypeLiteral.get(type), interner);
   }
 
   /** Returns true if the binding annotation is in the wrong place. */
@@ -546,7 +611,7 @@ public final class InjectionPoint {
       optional = ((Inject) atInject).optional();
     }
 
-    abstract InjectionPoint toInjectionPoint();
+    abstract InjectionPoint toInjectionPoint(@Nullable BuildInterner interner);
   }
 
   static class InjectableField extends InjectableMember {
@@ -558,8 +623,8 @@ public final class InjectionPoint {
     }
 
     @Override
-    InjectionPoint toInjectionPoint() {
-      return new InjectionPoint(declaringType, field, optional);
+    InjectionPoint toInjectionPoint(@Nullable BuildInterner interner) {
+      return new InjectionPoint(declaringType, field, optional, interner);
     }
   }
 
@@ -578,8 +643,8 @@ public final class InjectionPoint {
     }
 
     @Override
-    InjectionPoint toInjectionPoint() {
-      return new InjectionPoint(declaringType, method, optional);
+    InjectionPoint toInjectionPoint(@Nullable BuildInterner interner) {
+      return new InjectionPoint(declaringType, method, optional, interner);
     }
 
     public boolean isFinal() {
@@ -749,11 +814,12 @@ public final class InjectionPoint {
    * @param errors used to record errors
    */
   private static Set<InjectionPoint> getInjectionPoints(
-      final TypeLiteral<?> type, boolean statics, Errors errors) {
+      TypeLiteral<?> type, boolean statics, Errors errors, @Nullable BuildInterner interner) {
     InjectableMembers injectableMembers = new InjectableMembers();
     OverrideIndex overrideIndex = null;
 
-    List<TypeLiteral<?>> hierarchy = hierarchyFor(type);
+    List<TypeLiteral<?>> hierarchy =
+        hierarchyFor(MoreTypes.canonicalizeTypeLiteral(type, interner));
     int topIndex = hierarchy.size() - 1;
     for (int i = topIndex; i >= 0; i--) {
       if (overrideIndex != null && i < topIndex) {
@@ -823,7 +889,7 @@ public final class InjectionPoint {
     ImmutableSet.Builder<InjectionPoint> builder = ImmutableSet.builder();
     for (InjectableMember im = injectableMembers.head; im != null; im = im.next) {
       try {
-        builder.add(im.toInjectionPoint());
+        builder.add(im.toInjectionPoint(interner));
       } catch (ConfigurationException ignorable) {
         if (!im.optional) {
           errors.merge(ignorable.getErrorMessages());

@@ -22,7 +22,9 @@ import com.google.common.base.Objects;
 import com.google.inject.Binder;
 import com.google.inject.ConfigurationException;
 import com.google.inject.TypeLiteral;
+import com.google.inject.internal.BuildInterner;
 import java.util.Set;
+import javax.annotation.Nullable;
 
 /**
  * A request to inject the instance fields and methods of an instance. Requests are created
@@ -77,7 +79,11 @@ public final class InjectionRequest<T> implements Element {
    *     the valid injection points.
    */
   public Set<InjectionPoint> getInjectionPoints() throws ConfigurationException {
-    return InjectionPoint.forInstanceMethodsAndFields(type);
+    return getInjectionPoints(null);
+  }
+
+  Set<InjectionPoint> getInjectionPoints(@Nullable BuildInterner interner) {
+    return InjectionPoint.forInstanceMethodsAndFields(type, interner);
   }
 
   @Override

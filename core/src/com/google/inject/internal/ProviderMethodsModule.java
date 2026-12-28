@@ -18,6 +18,7 @@ package com.google.inject.internal;
 
 import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.inject.internal.GuiceInternal.GUICE_INTERNAL;
 
 import com.google.common.base.Objects;
 import com.google.common.collect.HashMultimap;
@@ -29,6 +30,7 @@ import com.google.inject.Key;
 import com.google.inject.Module;
 import com.google.inject.Provides;
 import com.google.inject.TypeLiteral;
+import com.google.inject.spi.Elements;
 import com.google.inject.spi.InjectionPoint;
 import com.google.inject.spi.Message;
 import com.google.inject.spi.ModuleAnnotatedMethodScanner;
@@ -306,10 +308,13 @@ public final class ProviderMethodsModule implements Module {
     Errors errors = new Errors(method);
 
     // prepare the parameter providers
-    InjectionPoint point = InjectionPoint.forMethod(method, typeLiteral);
+    BuildInterner interner = BuildInterner.forBinder(binder);
+    InjectionPoint point = Elements.forMethod(GUICE_INTERNAL, method, typeLiteral, interner);
     @SuppressWarnings("unchecked") // Define T as the method's return type.
     TypeLiteral<T> returnType = (TypeLiteral<T>) typeLiteral.getReturnType(method);
-    Key<T> key = getKey(errors, returnType, method, method.getAnnotations());
+    Key<T> key =
+        MoreTypes.canonicalizeKey(
+            getKey(errors, returnType, method, method.getAnnotations()), interner);
     boolean prepareMethodError = false;
     try {
       key =
@@ -333,6 +338,7 @@ public final class ProviderMethodsModule implements Module {
     if (key == null) { // scanner returned null. Skipping the binding.
       return null;
     }
+    key = MoreTypes.canonicalizeKey(key, interner);
 
     Class<? extends Annotation> scopeAnnotation =
         Annotations.findScopeAnnotation(errors, method.getAnnotations());

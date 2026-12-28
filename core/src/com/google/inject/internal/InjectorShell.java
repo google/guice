@@ -37,7 +37,6 @@ import com.google.inject.internal.util.SourceProvider;
 import com.google.inject.spi.BindingSourceRestriction;
 import com.google.inject.spi.Dependency;
 import com.google.inject.spi.Element;
-import com.google.inject.spi.Elements;
 import com.google.inject.spi.InjectionPoint;
 import com.google.inject.spi.ModuleAnnotatedMethodScannerBinding;
 import com.google.inject.spi.PrivateElements;
@@ -48,6 +47,7 @@ import java.lang.invoke.MethodHandles;
 import java.util.List;
 import java.util.Optional;
 import java.util.logging.Logger;
+import javax.annotation.Nullable;
 
 /**
  * InjectorShell is used by {@link InternalInjectorCreator} to recursively create a tree of
@@ -147,7 +147,9 @@ final class InjectorShell {
         Initializer initializer,
         ProcessedBindingData processedBindingData,
         ContinuousStopwatch stopwatch,
-        Errors errors) {
+        Errors errors,
+        @Nullable BuildInterner interner,
+        @Nullable List<InjectorImpl> createdInjectors) {
       checkState(stage != null, "Stage not initialized");
       checkState(privateElements == null || parent != null, "PrivateElements with no parent");
       checkState(bindingData != null, "no binding data. Did you remember to lock() ?");
@@ -161,7 +163,7 @@ final class InjectorShell {
       } else {
         modules.add(0, new InheritedScannersModule(parent.getBindingData()));
       }
-      elements.addAll(Elements.getElements(stage, modules));
+      elements.addAll(BuildInterner.getElements(interner, stage, modules));
 
       // Check binding source restrictions only for the root shell (note that the root shell
       // can have a parent Injector, when Injector.createChildInjector is called). It isn't
@@ -176,7 +178,11 @@ final class InjectorShell {
       optionsProcessor.process(null, elements);
       options = optionsProcessor.getOptions(stage, options);
 
-      InjectorImpl injector = new InjectorImpl(parent, bindingData, jitBindingData, options);
+      InjectorImpl injector =
+          new InjectorImpl(parent, bindingData, jitBindingData, options, interner);
+      if (createdInjectors != null) {
+        createdInjectors.add(injector);
+      }
       if (privateElements != null) {
         privateElements.initInjector(injector);
       }
@@ -234,7 +240,9 @@ final class InjectorShell {
       PrivateElementProcessor processor = new PrivateElementProcessor(errors);
       processor.process(injector, elements);
       for (Builder builder : processor.getInjectorShellBuilders()) {
-        injectorShells.addAll(builder.build(initializer, processedBindingData, stopwatch, errors));
+        injectorShells.addAll(
+            builder.build(
+                initializer, processedBindingData, stopwatch, errors, interner, createdInjectors));
       }
       stopwatch.resetAndLog("Private environment creation");
 

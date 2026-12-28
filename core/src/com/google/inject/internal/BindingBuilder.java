@@ -17,6 +17,7 @@
 package com.google.inject.internal;
 
 import static com.google.common.base.Preconditions.checkNotNull;
+import static com.google.inject.internal.GuiceInternal.GUICE_INTERNAL;
 
 import com.google.common.collect.ImmutableSet;
 import com.google.inject.Binder;
@@ -27,6 +28,7 @@ import com.google.inject.TypeLiteral;
 import com.google.inject.binder.AnnotatedBindingBuilder;
 import com.google.inject.binder.ScopedBindingBuilder;
 import com.google.inject.spi.Element;
+import com.google.inject.spi.Elements;
 import com.google.inject.spi.InjectionPoint;
 import com.google.inject.spi.Message;
 import java.lang.annotation.Annotation;
@@ -74,7 +76,11 @@ public class BindingBuilder<T> extends AbstractBindingBuilder<T>
     checkNotTargetted();
     BindingImpl<T> base = getBinding();
     setBinding(
-        new LinkedBindingImpl<T>(base.getSource(), base.getKey(), base.getScoping(), linkedKey));
+        new LinkedBindingImpl<T>(
+            base.getSource(),
+            base.getKey(),
+            base.getScoping(),
+            MoreTypes.canonicalizeKey(linkedKey, BuildInterner.forBinder(binder))));
     return this;
   }
 
@@ -86,7 +92,9 @@ public class BindingBuilder<T> extends AbstractBindingBuilder<T>
     Set<InjectionPoint> injectionPoints;
     if (instance != null) {
       try {
-        injectionPoints = InjectionPoint.forInstanceMethodsAndFields(instance.getClass());
+        injectionPoints =
+            Elements.forInstanceMethodsAndFields(
+                GUICE_INTERNAL, instance.getClass(), BuildInterner.forBinder(binder));
       } catch (ConfigurationException e) {
         copyErrorsToBinder(e);
         injectionPoints = e.getPartialValue();
@@ -115,7 +123,9 @@ public class BindingBuilder<T> extends AbstractBindingBuilder<T>
     // lookup the injection points, adding any errors to the binder's errors list
     Set<InjectionPoint> injectionPoints;
     try {
-      injectionPoints = InjectionPoint.forInstanceMethodsAndFields(provider.getClass());
+      injectionPoints =
+          Elements.forInstanceMethodsAndFields(
+              GUICE_INTERNAL, provider.getClass(), BuildInterner.forBinder(binder));
     } catch (ConfigurationException e) {
       copyErrorsToBinder(e);
       injectionPoints = e.getPartialValue();
@@ -149,7 +159,10 @@ public class BindingBuilder<T> extends AbstractBindingBuilder<T>
     BindingImpl<T> base = getBinding();
     setBinding(
         new LinkedProviderBindingImpl<T>(
-            base.getSource(), base.getKey(), base.getScoping(), providerKey));
+            base.getSource(),
+            base.getKey(),
+            base.getScoping(),
+            MoreTypes.canonicalizeKey(providerKey, BuildInterner.forBinder(binder))));
     return this;
   }
 
@@ -166,17 +179,19 @@ public class BindingBuilder<T> extends AbstractBindingBuilder<T>
     checkNotTargetted();
 
     BindingImpl<T> base = getBinding();
+    BuildInterner interner = BuildInterner.forBinder(binder);
 
     Set<InjectionPoint> injectionPoints;
     try {
-      injectionPoints = InjectionPoint.forInstanceMethodsAndFields(type);
+      injectionPoints = Elements.forInstanceMethodsAndFields(GUICE_INTERNAL, type, interner);
     } catch (ConfigurationException e) {
       copyErrorsToBinder(e);
       injectionPoints = e.getPartialValue();
     }
 
     try {
-      InjectionPoint constructorPoint = InjectionPoint.forConstructor(constructor, type);
+      InjectionPoint constructorPoint =
+          Elements.forConstructor(GUICE_INTERNAL, constructor, type, interner);
       setBinding(
           new ConstructorBindingImpl<T>(
               base.getKey(),

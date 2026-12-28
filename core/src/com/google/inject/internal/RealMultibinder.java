@@ -38,6 +38,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Set;
+import javax.annotation.Nullable;
 
 /**
  * The actual multibinder plays several roles:
@@ -99,34 +100,37 @@ public final class RealMultibinder<T> implements Module {
 
   RealMultibinder(Binder binder, Key<T> key) {
     this.binder = checkNotNull(binder, "binder");
-    this.bindingSelection = new BindingSelection<>(key);
+    this.bindingSelection = new BindingSelection<>(key, BuildInterner.forBinder(binder));
   }
 
   @SuppressWarnings({"unchecked", "rawtypes"}) // we use raw Key to link bindings together.
   @Override
   public void configure(Binder binder) {
     checkConfiguration(!bindingSelection.isInitialized(), "Multibinder was already initialized");
+    BuildInterner interner = BuildInterner.forBinder(binder);
 
     // Bind the setKey to the provider wrapped w/ extension support.
     binder
         .bind(bindingSelection.getSetKey())
         .toProvider(new RealMultibinderProvider<>(bindingSelection));
-    binder.bind(bindingSelection.getSetOfExtendsKey()).to(bindingSelection.getSetKey());
+    binder.bind(bindingSelection.getSetOfExtendsKey(interner)).to(bindingSelection.getSetKey());
 
     binder
-        .bind(bindingSelection.getCollectionOfProvidersKey())
+        .bind(bindingSelection.getCollectionOfProvidersKey(interner))
         .toProvider(new RealMultibinderCollectionOfProvidersProvider<T>(bindingSelection));
 
     // The collection this exposes is internally an ImmutableList, so it's OK to massage
     // the guice Provider to jakarta Provider in the value (since the guice Provider implements
     // jakarta Provider).
     binder
-        .bind(bindingSelection.getCollectionOfJakartaProvidersKey())
-        .to((Key) bindingSelection.getCollectionOfProvidersKey());
+        .bind(bindingSelection.getCollectionOfJakartaProvidersKey(interner))
+        .to((Key) bindingSelection.getCollectionOfProvidersKey(interner));
   }
 
   public void permitDuplicates() {
-    binder.install(new PermitDuplicatesModule(bindingSelection.getPermitDuplicatesKey()));
+    binder.install(
+        new PermitDuplicatesModule(
+            bindingSelection.getPermitDuplicatesKey(BuildInterner.forBinder(binder))));
   }
 
   /** Adds a new entry to the set and returns the key for it. */
@@ -439,9 +443,9 @@ public final class RealMultibinder<T> implements Module {
     @Override
     public ImmutableSet<Key<?>> getAlternateSetKeys() {
       return ImmutableSet.of(
-          (Key<?>) bindingSelection.getCollectionOfProvidersKey(),
-          (Key<?>) bindingSelection.getCollectionOfJakartaProvidersKey(),
-          (Key<?>) bindingSelection.getSetOfExtendsKey());
+          (Key<?>) bindingSelection.getCollectionOfProvidersKey(null),
+          (Key<?>) bindingSelection.getCollectionOfJakartaProvidersKey(null),
+          (Key<?>) bindingSelection.getSetOfExtendsKey(null));
     }
 
     @Override
@@ -536,9 +540,11 @@ public final class RealMultibinder<T> implements Module {
 
     private SingleParameterInjector<T>[] parameterinjectors;
 
-    BindingSelection(Key<T> key) {
-      this.setKey = key.ofType(setOf(key.getTypeLiteral()));
-      this.elementType = key.getTypeLiteral();
+    BindingSelection(Key<T> key, @Nullable BuildInterner interner) {
+      Key<T> canonicalKey = MoreTypes.canonicalizeKey(key, interner);
+      this.elementType = canonicalKey.getTypeLiteral();
+      this.setKey =
+          MoreTypes.canonicalizeKey(canonicalKey.ofType(setOf(this.elementType)), interner);
     }
 
     void initialize(InjectorImpl injector, Errors errors) throws ErrorsException {
@@ -548,6 +554,7 @@ public final class RealMultibinder<T> implements Module {
       if (isInitialized) {
         return;
       }
+      BuildInterner interner = injector.getBuildInterner();
       List<Binding<T>> bindings = Lists.newArrayList();
       Set<Indexer.IndexedBinding> index = Sets.newHashSet();
       Indexer indexer = new Indexer(injector);
@@ -568,10 +575,11 @@ public final class RealMultibinder<T> implements Module {
             // TODO(lukes): we should mark this as a non-nullable dependency since we don't accept
             // null.
             // Add a dependency on Key<T>
-            dependencies.add(Dependency.get(key));
+            dependencies.add(BuildInterner.getDependency(interner, key));
             // and add a dependency on Key<Provider<T>>
             providerDependencies.add(
-                Dependency.get(key.ofType(Types.providerOf(key.getTypeLiteral().getType()))));
+                BuildInterner.getDependency(
+                    interner, key.ofType(Types.providerOf(key.getTypeLiteral().getType()))));
           }
         }
       }
@@ -590,7 +598,9 @@ public final class RealMultibinder<T> implements Module {
     }
 
     boolean permitsDuplicates(Injector injector) {
-      return injector.getBindings().containsKey(getPermitDuplicatesKey());
+      return injector
+          .getBindings()
+          .containsKey(getPermitDuplicatesKey(BuildInterner.forInjector(injector)));
     }
 
     ImmutableList<Binding<T>> getBindings() {
@@ -619,37 +629,46 @@ public final class RealMultibinder<T> implements Module {
       return setName;
     }
 
-    Key<Boolean> getPermitDuplicatesKey() {
+    Key<Boolean> getPermitDuplicatesKey(@Nullable BuildInterner interner) {
       Key<Boolean> local = permitDuplicatesKey;
       if (local == null) {
         local =
-            permitDuplicatesKey = Key.get(Boolean.class, named(toString() + " permits duplicates"));
+            permitDuplicatesKey =
+                MoreTypes.canonicalizeKey(
+                    Key.get(Boolean.class, named(toString() + " permits duplicates")), interner);
       }
       return local;
     }
 
-    Key<Collection<Provider<T>>> getCollectionOfProvidersKey() {
+    Key<Collection<Provider<T>>> getCollectionOfProvidersKey(@Nullable BuildInterner interner) {
       Key<Collection<Provider<T>>> local = collectionOfProvidersKey;
       if (local == null) {
-        local = collectionOfProvidersKey = setKey.ofType(collectionOfProvidersOf(elementType));
+        local =
+            collectionOfProvidersKey =
+                MoreTypes.canonicalizeKey(
+                    setKey.ofType(collectionOfProvidersOf(elementType)), interner);
       }
       return local;
     }
 
-    Key<Collection<jakarta.inject.Provider<T>>> getCollectionOfJakartaProvidersKey() {
+    Key<Collection<jakarta.inject.Provider<T>>> getCollectionOfJakartaProvidersKey(
+        @Nullable BuildInterner interner) {
       Key<Collection<jakarta.inject.Provider<T>>> local = collectionOfJakartaProvidersKey;
       if (local == null) {
         local =
             collectionOfJakartaProvidersKey =
-                setKey.ofType(collectionOfJakartaProvidersOf(elementType));
+                MoreTypes.canonicalizeKey(
+                    setKey.ofType(collectionOfJakartaProvidersOf(elementType)), interner);
       }
       return local;
     }
 
-    Key<Set<? extends T>> getSetOfExtendsKey() {
+    Key<Set<? extends T>> getSetOfExtendsKey(@Nullable BuildInterner interner) {
       Key<Set<? extends T>> local = setOfExtendsKey;
       if (local == null) {
-        local = setOfExtendsKey = setKey.ofType(setOfExtendsOf(elementType));
+        local =
+            setOfExtendsKey =
+                MoreTypes.canonicalizeKey(setKey.ofType(setOfExtendsOf(elementType)), interner);
       }
       return local;
     }
@@ -690,7 +709,7 @@ public final class RealMultibinder<T> implements Module {
       if (element instanceof Binding) {
         Binding<?> binding = (Binding<?>) element;
         return keyMatches(binding.getKey())
-            || binding.getKey().equals(getPermitDuplicatesKey())
+            || binding.getKey().equals(getPermitDuplicatesKey(null))
             || binding.getKey().equals(setKey)
             || binding.getKey().equals(collectionOfProvidersKey)
             || binding.getKey().equals(collectionOfJakartaProvidersKey)

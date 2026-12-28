@@ -51,6 +51,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import javax.annotation.Nullable;
 
 /**
  * The actual mapbinder plays several roles:
@@ -262,7 +263,9 @@ public final class RealMapBinder<K, V> implements Module {
       TypeLiteral<V> valueType,
       Key<Map<K, V>> mapKey,
       RealMultibinder<Map.Entry<K, Provider<V>>> entrySetBinder) {
-    this.bindingSelection = new BindingSelection<>(keyType, valueType, mapKey, entrySetBinder);
+    this.bindingSelection =
+        new BindingSelection<>(
+            keyType, valueType, mapKey, entrySetBinder, BuildInterner.forBinder(binder));
     this.binder = binder;
     this.entrySetBinder = entrySetBinder;
   }
@@ -281,10 +284,14 @@ public final class RealMapBinder<K, V> implements Module {
         bindingSelection.getEntrySetBinder();
 
     Key<V> valueKey =
-        Key.get(
-            bindingSelection.getValueType(),
-            new RealElement(
-                entrySetBinder.getSetName(), MAPBINDER, bindingSelection.getKeyType().toString()));
+        MoreTypes.canonicalizeKey(
+            Key.get(
+                bindingSelection.getValueType(),
+                new RealElement(
+                    entrySetBinder.getSetName(),
+                    MAPBINDER,
+                    bindingSelection.getKeyType().toString())),
+            BuildInterner.forBinder(binder));
     entrySetBinder.addBinding().toProvider(new ProviderMapEntry<K, V>(key, valueKey));
     return valueKey;
   }
@@ -301,18 +308,19 @@ public final class RealMapBinder<K, V> implements Module {
   @Override
   public void configure(Binder binder) {
     checkConfiguration(!bindingSelection.isInitialized(), "MapBinder was already initialized");
+    BuildInterner interner = BuildInterner.forBinder(binder);
 
     // Binds a Map<K, Provider<V>>
     binder
-        .bind(bindingSelection.getProviderMapKey())
+        .bind(bindingSelection.getProviderMapKey(interner))
         .toProvider(new RealProviderMapProvider<>(bindingSelection));
 
     // The map this exposes is internally an ImmutableMap, so it's OK to massage
     // the guice Provider to jakarta Provider in the value (since Guice provider
     // implements jakarta Provider).
     binder
-        .bind(bindingSelection.getJakartaProviderMapKey())
-        .to((Key) bindingSelection.getProviderMapKey());
+        .bind(bindingSelection.getJakartaProviderMapKey(interner))
+        .to((Key) bindingSelection.getProviderMapKey(interner));
 
     // Bind Map<K, V> to the provider w/ extension support.
     binder
@@ -320,13 +328,13 @@ public final class RealMapBinder<K, V> implements Module {
         .toProvider(new ExtensionRealMapProvider<>(bindingSelection));
     // Bind Map<K, ? extends V> to the provider w/o the extension support.
     binder
-        .bind(bindingSelection.getMapOfKeyExtendsValueKey())
+        .bind(bindingSelection.getMapOfKeyExtendsValueKey(interner))
         .to((Key) bindingSelection.getMapKey());
 
     // The Map.Entries are all ProviderMapEntry instances which do not allow setValue, so it is
     // safe to massage the return type like this
     binder
-        .bind(bindingSelection.getEntrySetJakartaProviderKey())
+        .bind(bindingSelection.getEntrySetJakartaProviderKey(interner))
         .to((Key) bindingSelection.getEntrySetBinder().getSetKey());
   }
 
@@ -402,10 +410,11 @@ public final class RealMapBinder<K, V> implements Module {
         TypeLiteral<K> keyType,
         TypeLiteral<V> valueType,
         Key<Map<K, V>> mapKey,
-        RealMultibinder<Map.Entry<K, Provider<V>>> entrySetBinder) {
-      this.keyType = keyType;
-      this.valueType = valueType;
-      this.mapKey = mapKey;
+        RealMultibinder<Map.Entry<K, Provider<V>>> entrySetBinder,
+        @Nullable BuildInterner interner) {
+      this.keyType = MoreTypes.canonicalizeTypeLiteral(keyType, interner);
+      this.valueType = MoreTypes.canonicalizeTypeLiteral(valueType, interner);
+      this.mapKey = MoreTypes.canonicalizeKey(mapKey, interner);
       this.entrySetBinder = entrySetBinder;
       this.initializationState = InitializationState.UNINITIALIZED;
     }
@@ -539,16 +548,16 @@ public final class RealMapBinder<K, V> implements Module {
       }
 
       return key.equals(getMapKey())
-          || key.equals(getProviderMapKey())
-          || key.equals(getJakartaProviderMapKey())
-          || key.equals(getMultimapKey())
-          || key.equals(getProviderSetMultimapKey())
-          || key.equals(getJakartaProviderSetMultimapKey())
-          || key.equals(getProviderCollectionMultimapKey())
-          || key.equals(getJakartaProviderCollectionMultimapKey())
+          || key.equals(getProviderMapKey(null))
+          || key.equals(getJakartaProviderMapKey(null))
+          || key.equals(getMultimapKey(null))
+          || key.equals(getProviderSetMultimapKey(null))
+          || key.equals(getJakartaProviderSetMultimapKey(null))
+          || key.equals(getProviderCollectionMultimapKey(null))
+          || key.equals(getJakartaProviderCollectionMultimapKey(null))
           || key.equals(entrySetBinder.getSetKey())
-          || key.equals(getEntrySetJakartaProviderKey())
-          || key.equals(getMapOfKeyExtendsValueKey())
+          || key.equals(getEntrySetJakartaProviderKey(null))
+          || key.equals(getMapOfKeyExtendsValueKey(null))
           || matchesValueKey(key);
     }
 
@@ -561,89 +570,112 @@ public final class RealMapBinder<K, V> implements Module {
           && key.getTypeLiteral().equals(valueType);
     }
 
-    private Key<Map<K, Provider<V>>> getProviderMapKey() {
+    private Key<Map<K, Provider<V>>> getProviderMapKey(@Nullable BuildInterner interner) {
       Key<Map<K, Provider<V>>> local = providerMapKey;
       if (local == null) {
-        local = providerMapKey = mapKey.ofType(mapOfProviderOf(keyType, valueType));
+        local =
+            providerMapKey =
+                MoreTypes.canonicalizeKey(
+                    mapKey.ofType(mapOfProviderOf(keyType, valueType)), interner);
       }
       return local;
     }
 
-    private Key<Map<K, jakarta.inject.Provider<V>>> getJakartaProviderMapKey() {
+    private Key<Map<K, jakarta.inject.Provider<V>>> getJakartaProviderMapKey(
+        @Nullable BuildInterner interner) {
       Key<Map<K, jakarta.inject.Provider<V>>> local = jakartaProviderMapKey;
       if (local == null) {
-        local = jakartaProviderMapKey = mapKey.ofType(mapOfJakartaProviderOf(keyType, valueType));
+        local =
+            jakartaProviderMapKey =
+                MoreTypes.canonicalizeKey(
+                    mapKey.ofType(mapOfJakartaProviderOf(keyType, valueType)), interner);
       }
       return local;
     }
 
-    private Key<Map<K, Set<V>>> getMultimapKey() {
+    private Key<Map<K, Set<V>>> getMultimapKey(@Nullable BuildInterner interner) {
       Key<Map<K, Set<V>>> local = multimapKey;
       if (local == null) {
-        local = multimapKey = mapKey.ofType(mapOf(keyType, setOf(valueType)));
+        local =
+            multimapKey =
+                MoreTypes.canonicalizeKey(
+                    mapKey.ofType(mapOf(keyType, setOf(valueType))), interner);
       }
       return local;
     }
 
-    private Key<Map<K, Set<Provider<V>>>> getProviderSetMultimapKey() {
+    private Key<Map<K, Set<Provider<V>>>> getProviderSetMultimapKey(
+        @Nullable BuildInterner interner) {
       Key<Map<K, Set<Provider<V>>>> local = providerSetMultimapKey;
       if (local == null) {
-        local = providerSetMultimapKey = mapKey.ofType(mapOfSetOfProviderOf(keyType, valueType));
+        local =
+            providerSetMultimapKey =
+                MoreTypes.canonicalizeKey(
+                    mapKey.ofType(mapOfSetOfProviderOf(keyType, valueType)), interner);
       }
       return local;
     }
 
-    private Key<Map<K, Set<jakarta.inject.Provider<V>>>> getJakartaProviderSetMultimapKey() {
+    private Key<Map<K, Set<jakarta.inject.Provider<V>>>> getJakartaProviderSetMultimapKey(
+        @Nullable BuildInterner interner) {
       Key<Map<K, Set<jakarta.inject.Provider<V>>>> local = jakartaProviderSetMultimapKey;
       if (local == null) {
         local =
             jakartaProviderSetMultimapKey =
-                mapKey.ofType(mapOfSetOfJakartaProviderOf(keyType, valueType));
+                MoreTypes.canonicalizeKey(
+                    mapKey.ofType(mapOfSetOfJakartaProviderOf(keyType, valueType)), interner);
       }
       return local;
     }
 
-    private Key<Map<K, Collection<Provider<V>>>> getProviderCollectionMultimapKey() {
+    private Key<Map<K, Collection<Provider<V>>>> getProviderCollectionMultimapKey(
+        @Nullable BuildInterner interner) {
       Key<Map<K, Collection<Provider<V>>>> local = providerCollectionMultimapKey;
       if (local == null) {
         local =
             providerCollectionMultimapKey =
-                mapKey.ofType(mapOfCollectionOfProviderOf(keyType, valueType));
+                MoreTypes.canonicalizeKey(
+                    mapKey.ofType(mapOfCollectionOfProviderOf(keyType, valueType)), interner);
       }
       return local;
     }
 
     private Key<Map<K, Collection<jakarta.inject.Provider<V>>>>
-        getJakartaProviderCollectionMultimapKey() {
+        getJakartaProviderCollectionMultimapKey(@Nullable BuildInterner interner) {
       Key<Map<K, Collection<jakarta.inject.Provider<V>>>> local =
           jakartaProviderCollectionMultimapKey;
       if (local == null) {
         local =
             jakartaProviderCollectionMultimapKey =
-                mapKey.ofType(mapOfCollectionOfJakartaProviderOf(keyType, valueType));
+                MoreTypes.canonicalizeKey(
+                    mapKey.ofType(mapOfCollectionOfJakartaProviderOf(keyType, valueType)),
+                    interner);
       }
       return local;
     }
 
-    private Key<Set<Map.Entry<K, jakarta.inject.Provider<V>>>> getEntrySetJakartaProviderKey() {
+    private Key<Set<Map.Entry<K, jakarta.inject.Provider<V>>>> getEntrySetJakartaProviderKey(
+        @Nullable BuildInterner interner) {
       Key<Set<Map.Entry<K, jakarta.inject.Provider<V>>>> local = entrySetJakartaProviderKey;
       if (local == null) {
         local =
             entrySetJakartaProviderKey =
-                mapKey.ofType(setOfEntryOfJakartaProviderOf(keyType, valueType));
+                MoreTypes.canonicalizeKey(
+                    mapKey.ofType(setOfEntryOfJakartaProviderOf(keyType, valueType)), interner);
       }
       return local;
     }
 
     @SuppressWarnings("unchecked")
-    private Key<Map<K, ? extends V>> getMapOfKeyExtendsValueKey() {
+    private Key<Map<K, ? extends V>> getMapOfKeyExtendsValueKey(@Nullable BuildInterner interner) {
       Key<Map<K, ? extends V>> local = mapOfKeyExtendsValueKey;
       if (local == null) {
         Type extendsValue = Types.subtypeOf(valueType.getType());
         Type mapOfKeyAndExtendsValue = Types.mapOf(keyType.getType(), extendsValue);
         local =
             mapOfKeyExtendsValueKey =
-                (Key<Map<K, ? extends V>>) mapKey.ofType(mapOfKeyAndExtendsValue);
+                MoreTypes.canonicalizeKey(
+                    (Key<Map<K, ? extends V>>) mapKey.ofType(mapOfKeyAndExtendsValue), interner);
       }
       return local;
     }
@@ -719,6 +751,7 @@ public final class RealMapBinder<K, V> implements Module {
 
     @Override
     protected void doInitialize(InjectorImpl injector, Errors errors) {
+      BuildInterner interner = injector.getBuildInterner();
       ImmutableMap<K, Binding<V>> mapBindings = bindingSelection.getMapBindings();
       ImmutableMap.Builder<K, Provider<V>> mapOfProvidersBuilder =
           ImmutableMap.builderWithExpectedSize(mapBindings.size());
@@ -726,7 +759,8 @@ public final class RealMapBinder<K, V> implements Module {
           ImmutableSet.builderWithExpectedSize(mapBindings.size());
       for (Map.Entry<K, Binding<V>> entry : mapBindings.entrySet()) {
         mapOfProvidersBuilder.put(entry.getKey(), entry.getValue().getProvider());
-        dependenciesBuilder.add(Dependency.get(getKeyOfProvider(entry.getValue().getKey())));
+        dependenciesBuilder.add(
+            BuildInterner.getDependency(interner, getKeyOfProvider(entry.getValue().getKey())));
       }
 
       mapOfProviders = mapOfProvidersBuilder.buildOrThrow();
@@ -775,6 +809,7 @@ public final class RealMapBinder<K, V> implements Module {
 
     @Override
     protected void doInitialize(InjectorImpl injector, Errors errors) throws ErrorsException {
+      BuildInterner interner = injector.getBuildInterner();
       @SuppressWarnings("unchecked")
       K[] keysArray = (K[]) new Object[bindingSelection.getMapBindings().size()];
       keys = keysArray;
@@ -782,7 +817,7 @@ public final class RealMapBinder<K, V> implements Module {
           ImmutableSet.builderWithExpectedSize(bindingSelection.getMapBindings().size());
       int i = 0;
       for (Map.Entry<K, Binding<V>> entry : bindingSelection.getMapBindings().entrySet()) {
-        dependenciesBuilder.add(Dependency.get(entry.getValue().getKey()));
+        dependenciesBuilder.add(BuildInterner.getDependency(interner, entry.getValue().getKey()));
         keys[i] = entry.getKey();
         i++;
       }
@@ -889,14 +924,14 @@ public final class RealMapBinder<K, V> implements Module {
     @Override
     public Set<Key<?>> getAlternateMapKeys() {
       return ImmutableSet.of(
-          (Key<?>) bindingSelection.getJakartaProviderMapKey(),
-          (Key<?>) bindingSelection.getProviderMapKey(),
-          (Key<?>) bindingSelection.getProviderSetMultimapKey(),
-          (Key<?>) bindingSelection.getJakartaProviderSetMultimapKey(),
-          (Key<?>) bindingSelection.getProviderCollectionMultimapKey(),
-          (Key<?>) bindingSelection.getJakartaProviderCollectionMultimapKey(),
-          (Key<?>) bindingSelection.getMultimapKey(),
-          (Key<?>) bindingSelection.getMapOfKeyExtendsValueKey());
+          (Key<?>) bindingSelection.getJakartaProviderMapKey(null),
+          (Key<?>) bindingSelection.getProviderMapKey(null),
+          (Key<?>) bindingSelection.getProviderSetMultimapKey(null),
+          (Key<?>) bindingSelection.getJakartaProviderSetMultimapKey(null),
+          (Key<?>) bindingSelection.getProviderCollectionMultimapKey(null),
+          (Key<?>) bindingSelection.getJakartaProviderCollectionMultimapKey(null),
+          (Key<?>) bindingSelection.getMultimapKey(null),
+          (Key<?>) bindingSelection.getMapOfKeyExtendsValueKey(null));
     }
 
     @Override
@@ -1055,9 +1090,10 @@ public final class RealMapBinder<K, V> implements Module {
     @SuppressWarnings({"unchecked", "rawtypes"}) // we use raw Key to link bindings together.
     @Override
     public void configure(Binder binder) {
+      BuildInterner interner = BuildInterner.forBinder(binder);
       // Binds a Map<K, Set<Provider<V>>>
       binder
-          .bind(bindingSelection.getProviderSetMultimapKey())
+          .bind(bindingSelection.getProviderSetMultimapKey(interner))
           .toProvider(new RealProviderMultimapProvider<K, V>(bindingSelection.getMapKey()));
 
       // Provide links from a few different public keys to the providerMultimapKey.
@@ -1065,20 +1101,20 @@ public final class RealMapBinder<K, V> implements Module {
       // the guice Provider to jakarta Provider in the value (since the guice Provider implements
       // jakarta Provider).
       binder
-          .bind(bindingSelection.getJakartaProviderSetMultimapKey())
-          .to((Key) bindingSelection.getProviderSetMultimapKey());
+          .bind(bindingSelection.getJakartaProviderSetMultimapKey(interner))
+          .to((Key) bindingSelection.getProviderSetMultimapKey(interner));
 
       binder
-          .bind(bindingSelection.getProviderCollectionMultimapKey())
-          .to((Key) bindingSelection.getProviderSetMultimapKey());
+          .bind(bindingSelection.getProviderCollectionMultimapKey(interner))
+          .to((Key) bindingSelection.getProviderSetMultimapKey(interner));
 
       binder
-          .bind(bindingSelection.getJakartaProviderCollectionMultimapKey())
-          .to((Key) bindingSelection.getProviderSetMultimapKey());
+          .bind(bindingSelection.getJakartaProviderCollectionMultimapKey(interner))
+          .to((Key) bindingSelection.getProviderSetMultimapKey(interner));
 
       // Binds a Map<K, Set<V>>
       binder
-          .bind(bindingSelection.getMultimapKey())
+          .bind(bindingSelection.getMultimapKey(interner))
           .toProvider(new RealMultimapProvider(bindingSelection.getMapKey()));
     }
 
@@ -1109,6 +1145,7 @@ public final class RealMapBinder<K, V> implements Module {
 
       @Override
       protected void doInitialize(InjectorImpl injector, Errors errors) {
+        BuildInterner interner = injector.getBuildInterner();
         ImmutableMap.Builder<K, Set<Provider<V>>> multimapOfProvidersBuilder =
             ImmutableMap.builderWithExpectedSize(bindingSelection.getMultimapBindings().size());
         ImmutableSet.Builder<Dependency<?>> dependenciesBuilder = ImmutableSet.builder();
@@ -1118,7 +1155,8 @@ public final class RealMapBinder<K, V> implements Module {
               ImmutableSet.builderWithExpectedSize(entry.getValue().size());
           for (Binding<V> binding : entry.getValue()) {
             providersBuilder.add(binding.getProvider());
-            dependenciesBuilder.add(Dependency.get(getKeyOfProvider(binding.getKey())));
+            dependenciesBuilder.add(
+                BuildInterner.getDependency(interner, getKeyOfProvider(binding.getKey())));
           }
 
           multimapOfProvidersBuilder.put(entry.getKey(), providersBuilder.build());
@@ -1182,6 +1220,7 @@ public final class RealMapBinder<K, V> implements Module {
 
       @Override
       protected void doInitialize(InjectorImpl injector, Errors errors) throws ErrorsException {
+        BuildInterner interner = injector.getBuildInterner();
         @SuppressWarnings({"unchecked", "rawtypes"})
         PerKeyData<K, V>[] typedPerKeyData =
             new PerKeyData[bindingSelection.getMapBindings().size()];
@@ -1200,7 +1239,7 @@ public final class RealMapBinder<K, V> implements Module {
           Binding<V>[] bindingsArray = typedBindings;
           int j = 0;
           for (Binding<V> binding : bindings) {
-            Dependency<V> dependency = Dependency.get(binding.getKey());
+            Dependency<V> dependency = BuildInterner.getDependency(interner, binding.getKey());
             dependenciesBuilder.add(dependency);
             dependenciesForKey.add(dependency);
             bindingsArray[j] = binding;

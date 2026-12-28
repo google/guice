@@ -19,8 +19,10 @@ package com.google.inject.internal.util;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
+import com.google.inject.internal.BuildInterner;
 import com.google.inject.internal.KotlinSupport;
 import java.util.List;
+import javax.annotation.Nullable;
 
 /**
  * Provides access to the calling line of code.
@@ -88,10 +90,20 @@ public final class SourceProvider {
 
   /** Returns the non-skipped module class name. */
   public Object getFromClassNames(List<String> moduleClassNames) {
+    return getFromClassNames(moduleClassNames, null);
+  }
+
+  /**
+   * Returns the non-skipped module class name, interning the synthetic {@code configure} stack
+   * trace element via {@code interner} when non-null.
+   */
+  public Object getFromClassNames(List<String> moduleClassNames, @Nullable BuildInterner interner) {
     Preconditions.checkNotNull(moduleClassNames, "The list of module class names cannot be null.");
     for (final String moduleClassName : moduleClassNames) {
       if (!shouldBeSkipped(moduleClassName)) {
-        return new StackTraceElement(moduleClassName, "configure", null, -1);
+        return interner != null
+            ? interner.internConfigureStackTraceElement(moduleClassName)
+            : new StackTraceElement(moduleClassName, "configure", null, -1);
       }
     }
     return UNKNOWN_SOURCE;

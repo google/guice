@@ -142,7 +142,7 @@ public final class RealOptionalBinder<T> implements Module {
   private final Binder binder;
 
   private RealOptionalBinder(Binder binder, Key<T> typeKey) {
-    this.bindingSelection = new BindingSelection<>(typeKey);
+    this.bindingSelection = new BindingSelection<>(typeKey, BuildInterner.forBinder(binder));
     this.binder = binder;
   }
 
@@ -165,7 +165,7 @@ public final class RealOptionalBinder<T> implements Module {
   Key<T> getKeyForDefaultBinding() {
     bindingSelection.checkNotInitialized();
     addDirectTypeBinding(binder);
-    return bindingSelection.getKeyForDefaultBinding();
+    return bindingSelection.getKeyForDefaultBinding(BuildInterner.forBinder(binder));
   }
 
   public LinkedBindingBuilder<T> setDefault() {
@@ -181,7 +181,7 @@ public final class RealOptionalBinder<T> implements Module {
   Key<T> getKeyForActualBinding() {
     bindingSelection.checkNotInitialized();
     addDirectTypeBinding(binder);
-    return bindingSelection.getKeyForActualBinding();
+    return bindingSelection.getKeyForActualBinding(BuildInterner.forBinder(binder));
   }
 
   public LinkedBindingBuilder<T> setBinding() {
@@ -201,14 +201,16 @@ public final class RealOptionalBinder<T> implements Module {
     // If setDefault() or setBinding() is called then also
     // * T is bound
 
+    BuildInterner interner = BuildInterner.forBinder(binder);
     // cgcb.Optional<c.g.i.Provider<T>>
-    Key<Optional<Provider<T>>> guavaOptProviderKey = key.ofType(optionalOfProvider(typeLiteral));
+    Key<Optional<Provider<T>>> guavaOptProviderKey =
+        MoreTypes.canonicalizeKey(key.ofType(optionalOfProvider(typeLiteral)), interner);
     binder
         .bind(guavaOptProviderKey)
         .toProvider(new RealOptionalProviderProvider<>(bindingSelection));
     // ju.Optional<c.g.i.Provider<T>>
     Key<java.util.Optional<Provider<T>>> javaOptProviderKey =
-        key.ofType(javaOptionalOfProvider(typeLiteral));
+        MoreTypes.canonicalizeKey(key.ofType(javaOptionalOfProvider(typeLiteral)), interner);
     binder
         .bind(javaOptProviderKey)
         .toProvider(new JavaOptionalProviderProvider<>(bindingSelection));
@@ -223,12 +225,14 @@ public final class RealOptionalBinder<T> implements Module {
         .to((Key) javaOptProviderKey);
 
     // cgcb.Optional<T>
-    Key<Optional<T>> guavaOptKey = key.ofType(optionalOf(typeLiteral));
+    Key<Optional<T>> guavaOptKey =
+        MoreTypes.canonicalizeKey(key.ofType(optionalOf(typeLiteral)), interner);
     binder
         .bind(guavaOptKey)
         .toProvider(new RealOptionalKeyProvider<>(bindingSelection, guavaOptKey));
     // ju.Optional<T>
-    Key<java.util.Optional<T>> javaOptKey = key.ofType(javaOptionalOf(typeLiteral));
+    Key<java.util.Optional<T>> javaOptKey =
+        MoreTypes.canonicalizeKey(key.ofType(javaOptionalOf(typeLiteral)), interner);
     binder.bind(javaOptKey).toProvider(new JavaOptionalProvider<>(bindingSelection, javaOptKey));
   }
 
@@ -643,8 +647,8 @@ public final class RealOptionalBinder<T> implements Module {
     /** lazily allocated, by {@link #getKeyForActualBinding}. */
     private Key<T> actualBindingKey;
 
-    BindingSelection(Key<T> key) {
-      this.key = key;
+    BindingSelection(Key<T> key, @Nullable BuildInterner interner) {
+      this.key = MoreTypes.canonicalizeKey(key, interner);
     }
 
     void checkNotInitialized() {
@@ -661,8 +665,9 @@ public final class RealOptionalBinder<T> implements Module {
         return;
       }
       state = InitializationState.INITIALIZING;
-      actualBinding = injector.getExistingBinding(getKeyForActualBinding());
-      defaultBinding = injector.getExistingBinding(getKeyForDefaultBinding());
+      BuildInterner interner = injector.getBuildInterner();
+      actualBinding = injector.getExistingBinding(getKeyForActualBinding(interner));
+      defaultBinding = injector.getExistingBinding(getKeyForDefaultBinding(interner));
       // We should never create Jit bindings, but we can use them if some other binding created it.
       BindingImpl<T> userBinding = injector.getExistingBinding(key);
       if (actualBinding != null) {
@@ -681,9 +686,11 @@ public final class RealOptionalBinder<T> implements Module {
         actualBinding = userBinding;
       }
       if (binding != null) {
-        dependencies = ImmutableSet.<Dependency<?>>of(Dependency.get(binding.getKey()));
+        dependencies =
+            ImmutableSet.<Dependency<?>>of(BuildInterner.getDependency(interner, binding.getKey()));
         providerDependencies =
-            ImmutableSet.<Dependency<?>>of(Dependency.get(providerOf(binding.getKey())));
+            ImmutableSet.<Dependency<?>>of(
+                BuildInterner.getDependency(interner, providerOf(binding.getKey())));
         // If we are delegating to a binding that is delayed initialize, we need to initialize it
         // now.  This fixes ordering across multibinders which may depend on each other.
         injector.initializeBindingIfDelayed(binding, errors);
@@ -705,16 +712,20 @@ public final class RealOptionalBinder<T> implements Module {
       }
     }
 
-    Key<T> getKeyForDefaultBinding() {
+    Key<T> getKeyForDefaultBinding(@Nullable BuildInterner interner) {
       if (defaultBindingKey == null) {
-        defaultBindingKey = key.withAnnotation(new DefaultImpl(getBindingName()));
+        defaultBindingKey =
+            MoreTypes.canonicalizeKey(
+                key.withAnnotation(new DefaultImpl(getBindingName())), interner);
       }
       return defaultBindingKey;
     }
 
-    Key<T> getKeyForActualBinding() {
+    Key<T> getKeyForActualBinding(@Nullable BuildInterner interner) {
       if (actualBindingKey == null) {
-        actualBindingKey = key.withAnnotation(new ActualImpl(getBindingName()));
+        actualBindingKey =
+            MoreTypes.canonicalizeKey(
+                key.withAnnotation(new ActualImpl(getBindingName())), interner);
       }
       return actualBindingKey;
     }
@@ -781,8 +792,8 @@ public final class RealOptionalBinder<T> implements Module {
         Key<?> elementKey = ((Binding) element).getKey();
         // if it isn't one of the things we bound directly it might be an actual or default key,
         // or the javax or jakarta aliases of the optional provider.
-        return elementKey.equals(getKeyForActualBinding())
-            || elementKey.equals(getKeyForDefaultBinding())
+        return elementKey.equals(getKeyForActualBinding(null))
+            || elementKey.equals(getKeyForDefaultBinding(null))
             || elementKey.equals(key.ofType(javaOptionalOfJakartaProvider(typeLiteral)))
             || elementKey.equals(key.ofType(optionalOfJakartaProvider(typeLiteral)));
       }

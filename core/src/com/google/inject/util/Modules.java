@@ -32,12 +32,12 @@ import com.google.inject.Module;
 import com.google.inject.PrivateBinder;
 import com.google.inject.PrivateModule;
 import com.google.inject.Scope;
+import com.google.inject.internal.BuildInterner;
 import com.google.inject.internal.Errors;
 import com.google.inject.spi.DefaultBindingScopingVisitor;
 import com.google.inject.spi.DefaultElementVisitor;
 import com.google.inject.spi.Element;
 import com.google.inject.spi.ElementVisitor;
-import com.google.inject.spi.Elements;
 import com.google.inject.spi.ModuleAnnotatedMethodScannerBinding;
 import com.google.inject.spi.PrivateElements;
 import com.google.inject.spi.ScopeBinding;
@@ -216,7 +216,8 @@ public final class Modules {
     @Override
     public void configure() {
       Binder baseBinder = binder();
-      List<Element> baseElements = Elements.getElements(currentStage(), baseModules);
+      BuildInterner interner = BuildInterner.forBinder(baseBinder);
+      List<Element> baseElements = BuildInterner.getElements(interner, currentStage(), baseModules);
 
       // If the sole element was a PrivateElements, we want to override
       // the private elements within that -- so refocus our elements
@@ -239,7 +240,8 @@ public final class Modules {
       final ImmutableSet<Element> elements = ImmutableSet.copyOf(baseElements);
       final Module scannersModule = extractScanners(elements);
       final List<Element> overrideElements =
-          Elements.getElements(
+          BuildInterner.getElements(
+              interner,
               currentStage(),
               ImmutableList.<Module>builder().addAll(overrides).add(scannersModule).build());
 

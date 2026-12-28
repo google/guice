@@ -43,6 +43,7 @@ import com.google.inject.binder.AnnotatedConstantBindingBuilder;
 import com.google.inject.binder.AnnotatedElementBuilder;
 import com.google.inject.internal.AbstractBindingBuilder;
 import com.google.inject.internal.BindingBuilder;
+import com.google.inject.internal.BuildInterner;
 import com.google.inject.internal.ConstantBindingBuilderImpl;
 import com.google.inject.internal.Errors;
 import com.google.inject.internal.ExposureBuilder;
@@ -61,14 +62,17 @@ import com.google.inject.multibindings.Multibinder;
 import com.google.inject.multibindings.OptionalBinder;
 import com.google.inject.util.Modules;
 import java.lang.annotation.Annotation;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import javax.annotation.Nullable;
 import org.aopalliance.intercept.MethodInterceptor;
 
 /**
@@ -110,18 +114,40 @@ public final class Elements {
 
   /** Records the elements executed by {@code modules}. */
   public static List<Element> getElements(Stage stage, Iterable<? extends Module> modules) {
-    RecordingBinder binder = new RecordingBinder(stage);
-    for (Module module : modules) {
-      binder.install(module);
+    return getElementsInternal(stage, modules, new BuildInterner());
+  }
+
+  /**
+   * Internal version of {@link #getElements(Stage, Iterable)} that interns retained structural
+   * metadata via {@code interner} when non-null.
+   */
+  public static List<Element> getElements(
+      GuiceInternal guiceInternal,
+      Stage stage,
+      Iterable<? extends Module> modules,
+      @Nullable BuildInterner interner) {
+    checkNotNull(guiceInternal);
+    return getElementsInternal(stage, modules, interner);
+  }
+
+  private static List<Element> getElementsInternal(
+      Stage stage, Iterable<? extends Module> modules, @Nullable BuildInterner interner) {
+    RecordingBinder binder = new RecordingBinder(stage, new InternerHolder(interner));
+    try {
+      for (Module module : modules) {
+        binder.install(module);
+      }
+      binder.scanForAnnotatedMethods();
+      for (RecordingBinder child : binder.privateBindersForScanning) {
+        child.scanForAnnotatedMethods();
+      }
+      binder.permitMapConstruction.finish();
+      // Free the memory consumed by the stack trace elements cache
+      StackTraceElements.clearCache();
+      return Collections.unmodifiableList(binder.elements);
+    } finally {
+      binder.internerHolder.clear();
     }
-    binder.scanForAnnotatedMethods();
-    for (RecordingBinder child : binder.privateBindersForScanning) {
-      child.scanForAnnotatedMethods();
-    }
-    binder.permitMapConstruction.finish();
-    // Free the memory consumed by the stack trace elements cache
-    StackTraceElements.clearCache();
-    return Collections.unmodifiableList(binder.elements);
   }
 
   /** Returns a list of the top-level modules installed by the input {@code module}. */
@@ -153,6 +179,66 @@ public final class Elements {
     }
     // Preserve existing (untrusted) behavior for non-standard Binder implementations.
     return binder.withSource(source);
+  }
+
+  /** Internal forwarder to {@link InjectionPoint#forConstructor}. */
+  public static <T> InjectionPoint forConstructor(
+      GuiceInternal guiceInternal,
+      Constructor<T> constructor,
+      TypeLiteral<? extends T> type,
+      @Nullable BuildInterner interner) {
+    checkNotNull(guiceInternal);
+    return InjectionPoint.forConstructor(constructor, type, interner);
+  }
+
+  /** Internal forwarder to {@link InjectionPoint#forConstructorOf}. */
+  public static InjectionPoint forConstructorOf(
+      GuiceInternal guiceInternal,
+      TypeLiteral<?> type,
+      boolean atInjectRequired,
+      @Nullable BuildInterner interner) {
+    checkNotNull(guiceInternal);
+    return InjectionPoint.forConstructorOf(type, atInjectRequired, interner);
+  }
+
+  /** Internal forwarder to {@link InjectionPoint#forMethod}. */
+  public static <T> InjectionPoint forMethod(
+      GuiceInternal guiceInternal,
+      Method method,
+      TypeLiteral<T> type,
+      @Nullable BuildInterner interner) {
+    checkNotNull(guiceInternal);
+    return InjectionPoint.forMethod(method, type, interner);
+  }
+
+  /** Internal forwarder to {@link InjectionPoint#forInstanceMethodsAndFields(TypeLiteral)}. */
+  public static Set<InjectionPoint> forInstanceMethodsAndFields(
+      GuiceInternal guiceInternal, TypeLiteral<?> type, @Nullable BuildInterner interner) {
+    checkNotNull(guiceInternal);
+    return InjectionPoint.forInstanceMethodsAndFields(type, interner);
+  }
+
+  /** Internal forwarder to {@link InjectionPoint#forInstanceMethodsAndFields(Class)}. */
+  public static Set<InjectionPoint> forInstanceMethodsAndFields(
+      GuiceInternal guiceInternal, Class<?> type, @Nullable BuildInterner interner) {
+    checkNotNull(guiceInternal);
+    return InjectionPoint.forInstanceMethodsAndFields(type, interner);
+  }
+
+  /** Internal forwarder to {@link InjectionRequest#getInjectionPoints()}. */
+  public static Set<InjectionPoint> getInjectionPoints(
+      GuiceInternal guiceInternal, InjectionRequest<?> request, @Nullable BuildInterner interner) {
+    checkNotNull(guiceInternal);
+    return request.getInjectionPoints(interner);
+  }
+
+  /** Internal forwarder to {@link StaticInjectionRequest#getInjectionPoints()}. */
+  public static Set<InjectionPoint> getInjectionPoints(
+      GuiceInternal guiceInternal,
+      StaticInjectionRequest request,
+      @Nullable BuildInterner interner) {
+    checkNotNull(guiceInternal);
+    return request.getInjectionPoints(interner);
   }
 
   private static class ElementsAsModule implements Module {
@@ -190,7 +276,80 @@ public final class Elements {
     }
   }
 
-  private static class RecordingBinder implements Binder, PrivateBinder {
+  private static final class InternerHolder implements BuildInterner.Owner {
+    @Nullable private volatile BuildInterner interner;
+
+    InternerHolder(@Nullable BuildInterner interner) {
+      this.interner = interner;
+    }
+
+    @Override
+    @Nullable
+    public BuildInterner getBuildInterner() {
+      return interner;
+    }
+
+    void clear() {
+      interner = null;
+    }
+  }
+
+  private static final class ModuleSourceKey {
+    @Nullable final ModuleSource parent;
+    final Class<?> moduleClass;
+    final BindingSourceRestriction.PermitMap permitMap;
+    final int hashCode;
+
+    ModuleSourceKey(
+        @Nullable ModuleSource parent,
+        Class<?> moduleClass,
+        BindingSourceRestriction.PermitMap permitMap) {
+      this.parent = parent;
+      this.moduleClass = moduleClass;
+      this.permitMap = permitMap;
+      int h = System.identityHashCode(parent);
+      h = 31 * h + System.identityHashCode(moduleClass);
+      h = 31 * h + System.identityHashCode(permitMap);
+      this.hashCode = h;
+    }
+
+    @Override
+    @SuppressWarnings("ReferenceEquality") // PermitMap uses identity equality per builder
+    public boolean equals(Object obj) {
+      if (this == obj) {
+        return true;
+      } else if (!(obj instanceof ModuleSourceKey)) {
+        return false;
+      }
+      ModuleSourceKey other = (ModuleSourceKey) obj;
+      return parent == other.parent
+          && moduleClass == other.moduleClass
+          && permitMap == other.permitMap;
+    }
+
+    @Override
+    public int hashCode() {
+      return hashCode;
+    }
+  }
+
+  private static final class ModuleSourceInterner {
+    private final Map<ModuleSourceKey, ModuleSource> cache = new HashMap<>();
+
+    ModuleSource intern(
+        @Nullable ModuleSource parent,
+        Class<?> moduleClass,
+        BindingSourceRestriction.PermitMap effectivePermitMap) {
+      return cache.computeIfAbsent(
+          new ModuleSourceKey(parent, moduleClass, effectivePermitMap),
+          k ->
+              k.parent == null
+                  ? new ModuleSource(k.moduleClass, k.permitMap)
+                  : k.parent.createChild(k.moduleClass));
+    }
+  }
+
+  private static class RecordingBinder implements Binder, PrivateBinder, BuildInterner.Owner {
     private static final ImmutableSet<Class<?>> CLASSES_TO_SKIP =
         ImmutableSet.<Class<?>>builder()
             .add(
@@ -224,6 +383,7 @@ public final class Elements {
     private final List<RecordingBinder> privateBindersForScanning;
 
     private final BindingSourceRestriction.PermitMapConstruction permitMapConstruction;
+    final InternerHolder internerHolder;
 
     /** The current modules stack */
     protected ModuleSource moduleSource = null;
@@ -240,7 +400,7 @@ public final class Elements {
     private ModuleAnnotatedMethodScanner currentScanner = null;
     private boolean trustedSource = false;
 
-    private RecordingBinder(Stage stage) {
+    private RecordingBinder(Stage stage, InternerHolder internerHolder) {
       this.stage = stage;
       this.modules = Maps.newLinkedHashMap();
       this.scanners = Sets.newLinkedHashSet();
@@ -251,6 +411,7 @@ public final class Elements {
       this.privateElements = null;
       this.privateBindersForScanning = Lists.newArrayList();
       this.permitMapConstruction = new BindingSourceRestriction.PermitMapConstruction();
+      this.internerHolder = internerHolder;
     }
 
     /** Creates a recording binder that's backed by {@code prototype}. */
@@ -274,6 +435,7 @@ public final class Elements {
       this.privateElements = prototype.privateElements;
       this.privateBindersForScanning = prototype.privateBindersForScanning;
       this.permitMapConstruction = prototype.permitMapConstruction;
+      this.internerHolder = prototype.internerHolder;
       this.scannerSource = prototype.scannerSource;
     }
 
@@ -291,7 +453,14 @@ public final class Elements {
       this.privateElements = privateElements;
       this.privateBindersForScanning = parent.privateBindersForScanning;
       this.permitMapConstruction = parent.permitMapConstruction;
+      this.internerHolder = parent.internerHolder;
       this.scannerSource = parent.scannerSource;
+    }
+
+    @Override
+    @Nullable
+    public BuildInterner getBuildInterner() {
+      return internerHolder.getBuildInterner();
     }
 
     @Override
@@ -320,14 +489,16 @@ public final class Elements {
       checkNotNull(instance, "instance");
       elements.add(
           new InjectionRequest<T>(
-              getElementSource(), MoreTypes.canonicalizeForKey(type), instance));
+              getElementSource(),
+              MoreTypes.canonicalizeForKey(type, getBuildInterner()),
+              instance));
     }
 
     @Override
     public <T> MembersInjector<T> getMembersInjector(final TypeLiteral<T> typeLiteral) {
       final MembersInjectorLookup<T> element =
           new MembersInjectorLookup<T>(
-              getElementSource(), MoreTypes.canonicalizeForKey(typeLiteral));
+              getElementSource(), MoreTypes.canonicalizeForKey(typeLiteral, getBuildInterner()));
       elements.add(element);
       return element.getMembersInjector();
     }
@@ -511,7 +682,11 @@ public final class Elements {
     @Override
     public <T> AnnotatedBindingBuilder<T> bind(Key<T> key) {
       BindingBuilder<T> builder =
-          new BindingBuilder<T>(this, elements, getElementSource(), MoreTypes.canonicalizeKey(key));
+          new BindingBuilder<T>(
+              this,
+              elements,
+              getElementSource(),
+              MoreTypes.canonicalizeKey(key, getBuildInterner()));
       return builder;
     }
 
@@ -532,12 +707,17 @@ public final class Elements {
 
     @Override
     public <T> Provider<T> getProvider(final Key<T> key) {
-      return getProvider(Dependency.get(key));
+      return getProviderInternal(BuildInterner.getDependency(getBuildInterner(), key));
     }
 
     @Override
     public <T> Provider<T> getProvider(final Dependency<T> dependency) {
-      final ProviderLookup<T> element = new ProviderLookup<>(getElementSource(), dependency);
+      return getProviderInternal(MoreTypes.canonicalizeDependency(dependency, getBuildInterner()));
+    }
+
+    private <T> Provider<T> getProviderInternal(final Dependency<T> canonicalDependency) {
+      final ProviderLookup<T> element =
+          new ProviderLookup<>(getElementSource(), canonicalDependency);
       elements.add(element);
       return element.getProvider();
     }
@@ -656,16 +836,29 @@ public final class Elements {
       }
 
       ExposureBuilder<T> builder =
-          new ExposureBuilder<T>(this, getElementSource(), MoreTypes.canonicalizeKey(key));
+          new ExposureBuilder<T>(
+              this, getElementSource(), MoreTypes.canonicalizeKey(key, getBuildInterner()));
       privateElements.addExposureBuilder(builder);
       return builder;
     }
 
     protected ModuleSource getModuleSource(Class<?> module) {
-      if (moduleSource == null) {
-        return new ModuleSource(module, permitMapConstruction.getPermitMap());
+      BuildInterner interner = getBuildInterner();
+      if (interner == null) {
+        if (moduleSource == null) {
+          return new ModuleSource(module, permitMapConstruction.getPermitMap());
+        } else {
+          return moduleSource.createChild(module);
+        }
       }
-      return moduleSource.createChild(module);
+      ModuleSourceInterner spiInterner = (ModuleSourceInterner) interner.getSpiSourceInterner();
+      if (spiInterner == null) {
+        spiInterner = new ModuleSourceInterner();
+        interner.setSpiSourceInterner(spiInterner);
+      }
+      BindingSourceRestriction.PermitMap effectivePermitMap =
+          moduleSource != null ? moduleSource.getPermitMap() : permitMapConstruction.getPermitMap();
+      return spiInterner.intern(moduleSource, module, effectivePermitMap);
     }
 
     private ElementSource getElementSource() {
@@ -677,6 +870,7 @@ public final class Elements {
         originalSource = (ElementSource) declaringSource;
         declaringSource = originalSource.getDeclaringSource();
       }
+      BuildInterner interner = getBuildInterner();
       if (declaringSource == null) {
         IncludeStackTraceOption stackTraceOption = getIncludeStackTraceOption();
         if (stackTraceOption == IncludeStackTraceOption.ONLY_FOR_DECLARING_SOURCE) {
@@ -689,12 +883,16 @@ public final class Elements {
               && callingSource.getMethodName().equals("build")) {
             declaringSource = SourceProvider.UNKNOWN_SOURCE;
           } else {
-            declaringSource = callingSource;
+            declaringSource =
+                interner != null ? interner.internStackTraceElement(callingSource) : callingSource;
           }
         } else {
           // As neither 'declaring source' nor 'call stack' is available use 'module source'
-          declaringSource = sourceProvider.getFromClassNames(moduleSource.getModuleClassNames());
+          declaringSource =
+              sourceProvider.getFromClassNames(moduleSource.getModuleClassNames(), interner);
         }
+      } else if (interner != null && declaringSource instanceof StackTraceElement) {
+        declaringSource = interner.internStackTraceElement((StackTraceElement) declaringSource);
       }
       // Build the binding call stack
       return new ElementSource(
@@ -718,7 +916,7 @@ public final class Elements {
     private final LinkedHashSet<Module> topLevelModules = new LinkedHashSet<>();
 
     RecordTopLevelModulesBinder(Stage stage) {
-      super(stage);
+      super(stage, new InternerHolder(null));
     }
 
     private void record(Module module) {

@@ -16,10 +16,13 @@
 
 package com.google.inject.internal;
 
+import static com.google.inject.internal.GuiceInternal.GUICE_INTERNAL;
+
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 import com.google.inject.ConfigurationException;
 import com.google.inject.Stage;
+import com.google.inject.spi.Elements;
 import com.google.inject.spi.InjectionPoint;
 import com.google.inject.spi.InjectionRequest;
 import com.google.inject.spi.StaticInjectionRequest;
@@ -55,7 +58,8 @@ final class InjectionRequestProcessor extends AbstractProcessor {
   public Boolean visit(InjectionRequest<?> request) {
     Set<InjectionPoint> injectionPoints;
     try {
-      injectionPoints = request.getInjectionPoints();
+      injectionPoints =
+          Elements.getInjectionPoints(GUICE_INTERNAL, request, injector.getBuildInterner());
     } catch (ConfigurationException e) {
       errors.merge(e.getErrorMessages());
       injectionPoints = e.getPartialValue();
@@ -122,7 +126,8 @@ final class InjectionRequestProcessor extends AbstractProcessor {
       Errors errorsForMember = errors.withSource(source);
       Set<InjectionPoint> injectionPoints;
       try {
-        injectionPoints = request.getInjectionPoints();
+        injectionPoints =
+            Elements.getInjectionPoints(GUICE_INTERNAL, request, injector.getBuildInterner());
       } catch (ConfigurationException e) {
         errorsForMember.merge(e.getErrorMessages());
         injectionPoints = e.getPartialValue();

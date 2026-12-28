@@ -68,7 +68,7 @@ final class InternalProviderInstanceBindingImpl<T> extends ProviderInstanceBindi
     checkState(
         injector == this.getInjector(),
         "Binding should be initialized on the same injector that created it.");
-    originalFactory.dependency = Dependency.get(getKey());
+    originalFactory.dependency = BuildInterner.getDependency(injector.getBuildInterner(), getKey());
   }
 
   /** A base factory implementation. */

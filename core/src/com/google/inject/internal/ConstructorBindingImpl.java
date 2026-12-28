@@ -33,6 +33,7 @@ import com.google.inject.internal.util.Classes;
 import com.google.inject.spi.BindingTargetVisitor;
 import com.google.inject.spi.ConstructorBinding;
 import com.google.inject.spi.Dependency;
+import com.google.inject.spi.Elements;
 import com.google.inject.spi.InjectionPoint;
 import java.lang.annotation.Annotation;
 import java.lang.invoke.MethodHandle;
@@ -126,7 +127,11 @@ final class ConstructorBindingImpl<T> extends BindingImpl<T>
     if (constructorInjector == null) {
       try {
         constructorInjector =
-            InjectionPoint.forConstructorOf(key.getTypeLiteral(), atInjectRequired);
+            Elements.forConstructorOf(
+                GUICE_INTERNAL,
+                key.getTypeLiteral(),
+                atInjectRequired,
+                injector.getBuildInterner());
       } catch (ConfigurationException e) {
         throw errors.merge(e.getErrorMessages()).toException();
       }

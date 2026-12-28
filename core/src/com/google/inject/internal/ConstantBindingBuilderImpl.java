@@ -119,7 +119,9 @@ public final class ConstantBindingBuilderImpl<T> extends AbstractBindingBuilder<
     }
 
     BindingImpl<T> base = getBinding();
-    Key<T> key = base.getKey().ofType(typeAsClassT);
+    Key<T> key =
+        MoreTypes.canonicalizeKey(
+            base.getKey().ofType(typeAsClassT), BuildInterner.forBinder(binder));
 
     if (instanceAsT == null) {
       binder.addError(BINDING_TO_NULL);

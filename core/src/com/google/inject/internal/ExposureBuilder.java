@@ -44,14 +44,17 @@ public class ExposureBuilder<T> implements AnnotatedElementBuilder {
   public void annotatedWith(Class<? extends Annotation> annotationType) {
     Preconditions.checkNotNull(annotationType, "annotationType");
     checkNotAnnotated();
-    key = key.withAnnotation(annotationType);
+    key =
+        MoreTypes.canonicalizeKey(
+            key.withAnnotation(annotationType), BuildInterner.forBinder(binder));
   }
 
   @Override
   public void annotatedWith(Annotation annotation) {
     Preconditions.checkNotNull(annotation, "annotation");
     checkNotAnnotated();
-    key = key.withAnnotation(annotation);
+    key =
+        MoreTypes.canonicalizeKey(key.withAnnotation(annotation), BuildInterner.forBinder(binder));
   }
 
   public Key<?> getKey() {

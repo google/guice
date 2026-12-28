@@ -104,10 +104,20 @@ public final class InternalInjectorCreator {
     // Synchronize while we're building up the bindings and other injector data. This ensures that
     // the JIT bindings in the parent injector don't change while we're being built
     synchronized (shellBuilder.lock()) {
-      shells = shellBuilder.build(initializer, processedBindingData, stopwatch, errors);
-      stopwatch.resetAndLog("Injector construction");
+      BuildInterner interner = new BuildInterner();
+      List<InjectorImpl> createdInjectors = new ArrayList<>();
+      try {
+        shells =
+            shellBuilder.build(
+                initializer, processedBindingData, stopwatch, errors, interner, createdInjectors);
+        stopwatch.resetAndLog("Injector construction");
 
-      initializeStatically();
+        initializeStatically();
+      } finally {
+        for (InjectorImpl injector : createdInjectors) {
+          injector.clearBuildInterner();
+        }
+      }
     }
 
     injectDynamically();
