@@ -334,6 +334,24 @@ public class ScopesTest {
   }
 
   @Test
+  public void testSingletonScopedProviderDoesNotRetainOuterScope() {
+    Provider<Object> scoped = Scopes.SINGLETON.scope(Key.get(Object.class), Object::new);
+
+    assertSame(scoped.get(), scoped.get());
+
+    Class<?> scopedClass = scoped.getClass();
+    assertTrue(
+        "Singleton scoped provider should be a static nested class (no outer this)",
+        java.lang.reflect.Modifier.isStatic(scopedClass.getModifiers())
+            || scopedClass.getEnclosingClass() == null);
+    for (java.lang.reflect.Field field : scopedClass.getDeclaredFields()) {
+      assertFalse(
+          "Singleton scoped provider must not capture outer this: " + field.getName(),
+          field.getName().startsWith("this$"));
+    }
+  }
+
+  @Test
   public void testNoScopeIsNotSerializable() throws IOException {
     Asserts.assertNotSerializable(Scopes.NO_SCOPE);
   }
