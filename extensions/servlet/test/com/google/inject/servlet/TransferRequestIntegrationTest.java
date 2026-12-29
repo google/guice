@@ -16,6 +16,9 @@
 
 package com.google.inject.servlet;
 
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
 import com.google.common.collect.ImmutableMap;
 import com.google.inject.AbstractModule;
 import com.google.inject.Guice;
@@ -23,12 +26,21 @@ import com.google.inject.Injector;
 import com.google.inject.Key;
 import com.google.inject.OutOfScopeException;
 import com.google.inject.Provides;
+import com.google.inject.Singleton;
+import java.io.IOException;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import jakarta.servlet.FilterChain;
+import jakarta.servlet.FilterConfig;
+import jakarta.servlet.ServletContext;
+import jakarta.servlet.ServletException;
+import jakarta.servlet.http.HttpServlet;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import junit.framework.TestCase;
 
 // TODO: Add test for HTTP transferring.
@@ -203,5 +215,93 @@ public class TransferRequestIntegrationTest extends TestCase {
 
     ImmutableMap<Key<?>, Object> seedMap = ImmutableMap.of();
     assertFalse(ServletScopes.scopeRequest(callable, seedMap).call());
+  }
+
+  public void testTransferHttpRequest_concurrentUseBlocks() throws Exception {
+    Injector injector = createServletInjector(ConcurrentTransferServlet.class);
+    serviceRequest(injector);
+    assertTrue(injector.getInstance(ConcurrentTransferServlet.class).blocked);
+  }
+
+  public void testTransferHttpRequest_sameThreadOk() throws Exception {
+    Injector injector = createServletInjector(SameThreadTransferServlet.class);
+    serviceRequest(injector);
+    assertTrue(injector.getInstance(SameThreadTransferServlet.class).reentered);
+  }
+
+  private static Injector createServletInjector(Class<? extends HttpServlet> servlet) {
+    return Guice.createInjector(
+        new ServletModule() {
+          @Override
+          protected void configureServlets() {
+            serve("/*").with(servlet);
+          }
+        });
+  }
+
+  private static void serviceRequest(Injector injector) throws Exception {
+    FilterConfig filterConfig = mock(FilterConfig.class);
+    when(filterConfig.getServletContext()).thenReturn(mock(ServletContext.class));
+
+    HttpServletRequest request = mock(HttpServletRequest.class);
+    when(request.getRequestURI()).thenReturn("/");
+    when(request.getContextPath()).thenReturn("");
+    when(request.getMethod()).thenReturn("GET");
+
+    GuiceFilter guiceFilter = injector.getInstance(GuiceFilter.class);
+    guiceFilter.init(filterConfig);
+    try {
+      guiceFilter.doFilter(request, mock(HttpServletResponse.class), mock(FilterChain.class));
+    } finally {
+      guiceFilter.destroy();
+    }
+  }
+
+  @Singleton
+  public static final class ConcurrentTransferServlet extends HttpServlet {
+    boolean blocked;
+
+    @Override
+    protected void doGet(HttpServletRequest req, HttpServletResponse resp)
+        throws ServletException, IOException {
+      RequestScoper scoper = ServletScopes.transferRequest();
+      ExecutorService executor = Executors.newSingleThreadExecutor();
+      try {
+        Future<Boolean> future =
+            executor.submit(
+                () -> {
+                  RequestScoper.CloseableScope scope = scoper.open();
+                  try {
+                    return false;
+                  } finally {
+                    scope.close();
+                  }
+                });
+        try {
+          blocked = future.get(100, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+          blocked = true;
+        } catch (Exception e) {
+          throw new ServletException(e);
+        }
+      } finally {
+        executor.shutdown();
+      }
+    }
+  }
+
+  @Singleton
+  public static final class SameThreadTransferServlet extends HttpServlet {
+    boolean reentered;
+
+    @Override
+    protected void doGet(HttpServletRequest req, HttpServletResponse resp) {
+      RequestScoper.CloseableScope scope = ServletScopes.transferRequest().open();
+      try {
+        reentered = true;
+      } finally {
+        scope.close();
+      }
+    }
   }
 }
