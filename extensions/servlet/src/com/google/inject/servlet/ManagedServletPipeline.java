@@ -15,7 +15,9 @@
  */
 package com.google.inject.servlet;
 
+import com.google.common.base.Joiner;
 import com.google.common.base.Preconditions;
+import com.google.common.base.Splitter;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import com.google.inject.Binding;
@@ -46,6 +48,8 @@ class ManagedServletPipeline {
   private final ServletDefinition[] servletDefinitions;
   private static final TypeLiteral<ServletDefinition> SERVLET_DEFS =
       TypeLiteral.get(ServletDefinition.class);
+  private static final Splitter SLASH_SPLITTER = Splitter.on('/');
+  private static final Joiner SLASH_JOINER = Joiner.on('/');
 
   @Inject
   public ManagedServletPipeline(Injector injector) {
@@ -107,13 +111,17 @@ class ManagedServletPipeline {
    *     no mapping was found.
    */
   RequestDispatcher getRequestDispatcher(String path) {
-    final String newRequestUri = path;
+    final String newRequestUri = canonicalizePath(path);
+    if (newRequestUri == null) {
+      // The path resolves outside of the servlet context, so there is nothing here to dispatch to.
+      return null;
+    }
 
     // TODO(user): check servlet spec to see if the following is legal or not.
     // Need to strip query string if requested...
 
     for (final ServletDefinition servletDefinition : servletDefinitions) {
-      if (servletDefinition.shouldServe(path)) {
+      if (servletDefinition.shouldServe(newRequestUri)) {
         return new RequestDispatcher() {
           @Override
           public void forward(ServletRequest servletRequest, ServletResponse servletResponse)
@@ -166,6 +174,47 @@ class ManagedServletPipeline {
 
     //otherwise, can't process
     return null;
+  }
+
+  /**
+   * Resolves the '.' and '..' segments of a dispatcher path, and returns null if the path resolves
+   * outside of the servlet context. A container decodes the path before it resolves the dot
+   * segments and maps the result, so encoded separators and dots are resolved here as well. The
+   * query string, if any, is left untouched.
+   */
+  // @Nullable
+  private static String canonicalizePath(String path) {
+    int queryStart = path.indexOf('?');
+    String query = "";
+    if (queryStart != -1) {
+      query = path.substring(queryStart);
+      path = path.substring(0, queryStart);
+    }
+    path = path.replace("%2f", "/").replace("%2F", "/");
+
+    List<String> segments = Lists.newArrayList();
+    for (String segment : SLASH_SPLITTER.split(path)) {
+      String dots = segment.replace("%2e", ".").replace("%2E", ".");
+      if (".".equals(dots)) {
+        continue;
+      }
+      if ("..".equals(dots)) {
+        // The leading segment of an absolute path is the empty string, so a path that pops it is
+        // reaching above the context root.
+        if (segments.size() < 2) {
+          return null;
+        }
+        segments.remove(segments.size() - 1);
+        continue;
+      }
+      segments.add(segment);
+    }
+
+    String canonical = SLASH_JOINER.join(segments);
+    if (canonical.isEmpty() && path.startsWith("/")) {
+      canonical = "/";
+    }
+    return canonical + query;
   }
 
   // visible for testing

@@ -239,6 +239,70 @@ public class ServletPipelineRequestDispatcherTest extends TestCase {
     dispatcher.forward(mockRequest, mockResponse);
   }
 
+  public final void testForwardResolvesDotSegmentsBeforeDispatch()
+      throws IOException, ServletException {
+    final List<String> paths = new ArrayList<>();
+    final ManagedServletPipeline pipeline = pipelineServing("/files/*", paths);
+
+    final RequestDispatcher dispatcher = pipeline.getRequestDispatcher("/files/a/../b.txt");
+
+    assertNotNull(dispatcher);
+    dispatcher.forward(mock(HttpServletRequest.class), mock(HttpServletResponse.class));
+
+    assertEquals(ImmutableList.of("/files/b.txt"), paths);
+  }
+
+  public final void testDispatcherDeclinesPathsOutsideOfTheServletContext()
+      throws ServletException {
+    final ManagedServletPipeline pipeline = pipelineServing("/files/*", new ArrayList<String>());
+
+    assertNull(pipeline.getRequestDispatcher("/files/../../etc/passwd"));
+    assertNull(pipeline.getRequestDispatcher("/files/%2e%2e/%2e%2e/etc/passwd"));
+    assertNull(pipeline.getRequestDispatcher("/files/..%2f..%2fetc/passwd"));
+  }
+
+  /**
+   * Returns a pipeline with a single servlet mapped to the given pattern, which records the request
+   * URI of every request it is dispatched.
+   */
+  private static ManagedServletPipeline pipelineServing(
+      String pattern, final List<String> servicedPaths) throws ServletException {
+    final ServletDefinition servletDefinition =
+        new ServletDefinition(
+            Key.get(HttpServlet.class),
+            UriPatternType.get(UriPatternType.SERVLET, pattern),
+            new HashMap<String, String>(),
+            null);
+
+    final Injector injector = mock(Injector.class);
+    final Binding<HttpServlet> binding = mock(Binding.class);
+    final HttpServlet mockServlet =
+        new HttpServlet() {
+          @Override
+          protected void service(
+              HttpServletRequest request, HttpServletResponse httpServletResponse) {
+            servicedPaths.add(request.getRequestURI());
+          }
+        };
+
+    when(binding.acceptScopingVisitor((BindingScopingVisitor) any())).thenReturn(true);
+    when(injector.getBinding(Key.get(HttpServlet.class))).thenReturn(binding);
+    when(injector.getInstance(HTTP_SERLVET_KEY)).thenReturn(mockServlet);
+
+    final Key<ServletDefinition> servetDefsKey = Key.get(TypeLiteral.get(ServletDefinition.class));
+
+    Binding<ServletDefinition> mockBinding = mock(Binding.class);
+    when(injector.findBindingsByType(eq(servetDefsKey.getTypeLiteral())))
+        .thenReturn(ImmutableList.<Binding<ServletDefinition>>of(mockBinding));
+    Provider<ServletDefinition> bindingProvider = Providers.of(servletDefinition);
+    when(mockBinding.getProvider()).thenReturn(bindingProvider);
+
+    // Have to init the Servlet before we can dispatch to it.
+    servletDefinition.init(null, injector, Sets.<HttpServlet>newIdentityHashSet());
+
+    return new ManagedServletPipeline(injector);
+  }
+
   public final void testWrappedRequestUriAndUrlConsistency() {
     final HttpServletRequest mockRequest = mock(HttpServletRequest.class);
     when(mockRequest.getScheme()).thenReturn("http");
