@@ -20,6 +20,7 @@ import static com.google.inject.servlet.ManagedServletPipeline.REQUEST_DISPATCHE
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -111,6 +112,7 @@ public class ServletPipelineRequestDispatcherTest extends TestCase {
 
     verify(requestMock).setAttribute(REQUEST_DISPATCHER_REQUEST, true);
     verify(requestMock).removeAttribute(REQUEST_DISPATCHER_REQUEST);
+    assertContainerDispatchAttributesUntouched(requestMock);
   }
 
   public final void testForwardToManagedServlet() throws IOException, ServletException {
@@ -172,6 +174,31 @@ public class ServletPipelineRequestDispatcherTest extends TestCase {
     verify(requestMock).setAttribute(REQUEST_DISPATCHER_REQUEST, true);
     verify(requestMock).removeAttribute(REQUEST_DISPATCHER_REQUEST);
     verify(mockResponse).resetBuffer();
+    assertContainerDispatchAttributesUntouched(requestMock);
+  }
+
+  /**
+   * The {@code jakarta.servlet.forward.*} and {@code jakarta.servlet.include.*} attributes are
+   * written by the container, hold {@code String} path values and are read to tell a forwarded
+   * request from a direct one, so dispatching through the pipeline must not write or drop them.
+   */
+  private static void assertContainerDispatchAttributesUntouched(HttpServletRequest request) {
+    for (String attribute :
+        new String[] {
+          RequestDispatcher.FORWARD_REQUEST_URI,
+          RequestDispatcher.FORWARD_CONTEXT_PATH,
+          RequestDispatcher.FORWARD_SERVLET_PATH,
+          RequestDispatcher.FORWARD_PATH_INFO,
+          RequestDispatcher.FORWARD_QUERY_STRING,
+          RequestDispatcher.INCLUDE_REQUEST_URI,
+          RequestDispatcher.INCLUDE_CONTEXT_PATH,
+          RequestDispatcher.INCLUDE_SERVLET_PATH,
+          RequestDispatcher.INCLUDE_PATH_INFO,
+          RequestDispatcher.INCLUDE_QUERY_STRING
+        }) {
+      verify(request, never()).setAttribute(eq(attribute), any());
+      verify(request, never()).removeAttribute(attribute);
+    }
   }
 
   public final void testForwardToManagedServletFailureOnCommittedBuffer()
