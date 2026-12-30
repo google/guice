@@ -84,6 +84,11 @@ public final class Message implements Serializable, Element {
     this(ImmutableList.of(), message, null);
   }
 
+  /** Returns the id of this error. */
+  public ErrorId getErrorId() {
+    return errorId;
+  }
+
   /**
    * Returns details about this error message.
    *

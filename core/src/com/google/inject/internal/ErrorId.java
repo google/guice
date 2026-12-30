@@ -62,6 +62,8 @@ public enum ErrorId {
   TOO_MANY_CONSTRUCTORS,
   VOID_PROVIDER_METHOD,
 
+  EXCEPTION_IN_CONFIGURE,
+
   // All other uncommon type of errors
   OTHER;
 }

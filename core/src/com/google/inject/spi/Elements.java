@@ -45,6 +45,7 @@ import com.google.inject.internal.AbstractBindingBuilder;
 import com.google.inject.internal.BindingBuilder;
 import com.google.inject.internal.BuildInterner;
 import com.google.inject.internal.ConstantBindingBuilderImpl;
+import com.google.inject.internal.ErrorId;
 import com.google.inject.internal.Errors;
 import com.google.inject.internal.ExposureBuilder;
 import com.google.inject.internal.GuiceInternal;
@@ -613,7 +614,15 @@ public final class Elements {
         if (!messages.isEmpty()) {
           elements.addAll(messages);
         } else {
-          addError(e);
+          // Tag the error so that follow-on errors caused by the aborted configure() (such as
+          // missing bindings) can be suppressed when reporting.
+          String message = "An exception was caught and reported. Message: " + e.getMessage();
+          elements.add(
+              new Message(
+                  ErrorId.EXCEPTION_IN_CONFIGURE,
+                  ImmutableList.of((Object) getElementSource()),
+                  message,
+                  e));
         }
       }
       binder.install(ProviderMethodsModule.forModule(module));

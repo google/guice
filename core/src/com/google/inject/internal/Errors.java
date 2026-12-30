@@ -586,7 +586,27 @@ public final class Errors implements Serializable {
       return;
     }
 
-    CreationException exception = new CreationException(getMessages());
+    List<Message> messages = getMessages();
+    // If a module's configure() threw, bindings it would have created are missing, so errors
+    // about missing implementations are just noise that hides the real cause.
+    boolean configureFailed = false;
+    for (Message message : messages) {
+      if (message.getErrorId() == ErrorId.EXCEPTION_IN_CONFIGURE) {
+        configureFailed = true;
+        break;
+      }
+    }
+    if (configureFailed) {
+      ImmutableList.Builder<Message> filtered = ImmutableList.builder();
+      for (Message message : messages) {
+        if (message.getErrorId() != ErrorId.MISSING_IMPLEMENTATION) {
+          filtered.add(message);
+        }
+      }
+      messages = filtered.build();
+    }
+
+    CreationException exception = new CreationException(messages);
     throw exception;
   }
 
