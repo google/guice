@@ -133,10 +133,15 @@ final class ServletUtils {
     // trailing "." or ".." names a directory, so (as in RFC 3986 section 5.2.4) the result keeps a
     // trailing '/': "/foo/." -> "/foo/" and "/foo/bar/.." -> "/foo/".
     boolean trailingSlash = false;
-    for (String segment : SLASH_SPLITTER.split(path)) {
-      if (segment.isEmpty() || ".".equals(segment)) {
+    for (String segment : SLASH_SPLITTER.split(path.replace('\\', '/'))) {
+      String stripped = segment;
+      int paramStart = stripped.indexOf(';');
+      if (paramStart != -1) {
+        stripped = stripped.substring(0, paramStart);
+      }
+      if (segment.isEmpty() || ".".equals(stripped)) {
         trailingSlash = true;
-      } else if ("..".equals(segment)) {
+      } else if ("..".equals(stripped)) {
         // A ".." with nothing left to remove is dropped rather than rejected, as in RFC 3986
         // section 5.2.4 and normalizePath(). The request has already been routed at this point, and
         // throwing from getPathInfo() would surface as an unexpected error in servlet code.
