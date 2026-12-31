@@ -94,6 +94,11 @@ public class ServletUtilsTest extends TestCase {
     assertEquals("/secret", ServletUtils.removeDotSegments("/../../secret"));
     assertEquals("/secret", ServletUtils.removeDotSegments("/foo/../../../secret"));
     assertEquals("secret", ServletUtils.removeDotSegments("../secret"));
+    // Path parameters and backslashes must not hide a dot segment.
+    assertEquals("/secret", ServletUtils.removeDotSegments("/..;x/secret"));
+    assertEquals("/secret", ServletUtils.removeDotSegments("/foo/..;x/secret"));
+    assertEquals("/secret", ServletUtils.removeDotSegments("/foo/..\\secret"));
+    assertEquals("/foo/bar;jsessionid=1", ServletUtils.removeDotSegments("/foo/bar;jsessionid=1"));
   }
 
   private String getContextRelativePath(String contextPath, String requestPath) {
