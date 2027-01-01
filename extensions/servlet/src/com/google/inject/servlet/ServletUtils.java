@@ -100,7 +100,14 @@ final class ServletUtils {
       if (".".equals(normalized)) {
         // skip
       } else if ("..".equals(normalized)) {
-        if (segments.size() > 1) {
+        // An empty segment (from a repeated '/') must not absorb the
+        // "..": "/a//../b" has to resolve like "/a/../b", and a relative
+        // "a/../b" must drop "a". Only the leading empty segment that
+        // marks the root is kept.
+        while (segments.size() > 1 && segments.get(segments.size() - 1).isEmpty()) {
+          segments.remove(segments.size() - 1);
+        }
+        if (segments.size() > 1 || (segments.size() == 1 && !segments.get(0).isEmpty())) {
           segments.remove(segments.size() - 1);
         }
       } else {
