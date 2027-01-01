@@ -58,6 +58,17 @@ public class UriPatternTypeTest extends TestCase {
     assertFalse(pattern.matches("/foo?val=1"));
   }
 
+  public void testInvalidServletPatterns() {
+    for (String pattern : new String[] {"foo/*", "*foo", "", "/foo*", "foo"}) {
+      try {
+        UriPatternType.get(UriPatternType.SERVLET, pattern);
+        fail("expected IllegalArgumentException for pattern: " + pattern);
+      } catch (IllegalArgumentException expected) {
+        // expected
+      }
+    }
+  }
+
   public void testPatternWithPercentEncodedChars_servlet() {
     try {
       UriPatternType.get(UriPatternType.SERVLET, "/foo/%2f/*");
