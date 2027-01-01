@@ -65,6 +65,20 @@ public enum UriPatternType {
     }
 
     public ServletStyleUriPatternMatcher(String pattern) {
+      // Servlet url-patterns are "/*", "/path/*", "*.ext" or an exact
+      // "/path". Anything else (e.g. "foo/*" or "*foo") can never match
+      // the way its author intended, so fail at registration time.
+      boolean valid =
+          pattern.startsWith("*.")
+              ? pattern.indexOf('*', 1) < 0
+              : pattern.startsWith("/")
+                  && (!pattern.contains("*") || pattern.endsWith("/*"));
+      if (!valid) {
+        throw new IllegalArgumentException(
+            "Invalid servlet pattern: '"
+                + pattern
+                + "'. Patterns must be '/*', '/path/*', '*.ext' or an exact '/path'.");
+      }
       this.originalPattern = pattern;
       if (pattern.startsWith("*")) {
         this.literal = pattern.substring(1);
