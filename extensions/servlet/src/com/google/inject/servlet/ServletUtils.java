@@ -108,6 +108,11 @@ final class ServletUtils {
       }
     }
     SLASH_JOINER.appendTo(sb, segments);
+    if (sb.length() == 0 && path.startsWith("/")) {
+      // Every segment was resolved away (e.g. "/foo/.." or "/."),
+      // which is the root path, not the empty path.
+      sb.append('/');
+    }
     if (query != null) {
       sb.append(query);
     }
