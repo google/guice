@@ -75,6 +75,15 @@ public class ServletUtilsTest extends TestCase {
     assertEquals("foo%25-0bar", ServletUtils.normalizePath("foo%-0bar"));
   }
 
+  public void testNormalizePath_dotDotAfterEmptySegment() {
+    // A repeated '/' must not let the empty segment absorb the "..".
+    assertEquals("/b", ServletUtils.normalizePath("/a//../b"));
+    assertEquals("/b", ServletUtils.normalizePath("/a/../b"));
+    assertEquals("b", ServletUtils.normalizePath("a/../b"));
+    assertEquals("/b", ServletUtils.normalizePath("/../b"));
+    assertEquals("/a/b", ServletUtils.normalizePath("/a/b"));
+  }
+
   public void testRemoveDotSegments() {
     assertNull(ServletUtils.removeDotSegments(null));
     assertEquals("", ServletUtils.removeDotSegments(""));
