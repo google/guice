@@ -73,6 +73,11 @@ public class ServletUtilsTest extends TestCase {
     assertEquals("foo%25-bar", ServletUtils.normalizePath("foo%-bar"));
     assertEquals("foo%25+bar", ServletUtils.normalizePath("foo%+bar"));
     assertEquals("foo%25-0bar", ServletUtils.normalizePath("foo%-0bar"));
+    // Resolving every segment of an absolute path gives the root, not "".
+    assertEquals("/", ServletUtils.normalizePath("/foo/.."));
+    assertEquals("/", ServletUtils.normalizePath("/.."));
+    assertEquals("/", ServletUtils.normalizePath("/."));
+    assertEquals("/bar", ServletUtils.normalizePath("/foo/../bar"));
   }
 
   public void testRemoveDotSegments() {
