@@ -108,6 +108,12 @@ final class ServletUtils {
       }
     }
     SLASH_JOINER.appendTo(sb, segments);
+    // A final "." or ".." segment denotes a directory, so keep the trailing
+    // slash ("/foo/." -> "/foo/"), matching removeDotSegments.
+    if ((path.endsWith("/.") || path.endsWith("/..")) && sb.length() > 0
+        && sb.charAt(sb.length() - 1) != '/') {
+      sb.append('/');
+    }
     if (query != null) {
       sb.append(query);
     }

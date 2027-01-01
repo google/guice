@@ -73,6 +73,9 @@ public class ServletUtilsTest extends TestCase {
     assertEquals("foo%25-bar", ServletUtils.normalizePath("foo%-bar"));
     assertEquals("foo%25+bar", ServletUtils.normalizePath("foo%+bar"));
     assertEquals("foo%25-0bar", ServletUtils.normalizePath("foo%-0bar"));
+    assertEquals("/foo/", ServletUtils.normalizePath("/foo/."));
+    assertEquals("/foo/", ServletUtils.normalizePath("/foo/bar/.."));
+    assertEquals("/foo/", ServletUtils.normalizePath("/foo/"));
   }
 
   public void testRemoveDotSegments() {
